@@ -34,6 +34,48 @@ sync-webdav-unraid start
 
 LAN clients use `http://UNRAID_IP:4918/`. Use an empty scope (`''`) for the Sync Folder or a path such as `'Backups/Unraid/'` for a subfolder. Use `none` to return to local-only access. WebDAV clients can use the endpoint directly. A filesystem mount requires a separate client such as Rclone.
 
+## Command reference
+
+Run `sync-webdav-unraid <command>` from the Unraid root terminal. Start the array and make sure the `appdata` share is available before installing the server, signing in, or starting WebDAV.
+
+| Command | What it does |
+|---|---|
+| `help`, `-h`, `--help` | Displays usage. Running `sync-webdav-unraid` with no arguments also displays help. |
+| `install` | Downloads and installs the official Sync WebDAV server if its executable is missing. |
+| `login` | Starts browser-based Sync.com sign-in and saves the default profile. Installs the server first if needed. Save the generated WebDAV password when it appears. |
+| `configure PORT ALLOW SCOPE` | Saves the listener port, allowed client IPs or CIDR blocks, and Sync folder scope. Stop the service before changing settings. |
+| `start` | Starts WebDAV using the saved settings. The existing array autostart preference stays in effect. |
+| `stop` | Stops WebDAV for the current array session. If autostart is enabled, the service starts again the next time the array starts. |
+| `enable` | Starts WebDAV and enables autostart after startup succeeds. |
+| `disable` | Turns off array autostart and stops WebDAV. |
+| `status` | Shows whether WebDAV is running and whether array autostart is enabled. |
+| `logs` | Prints the last 60 lines of the most recent server log from the current boot. |
+| `reset-password` | Replaces the WebDAV client password. Stop the service first, then restart it and update your clients with the new password. |
+| `logout` | Removes the saved Sync.com sign-in for the default profile. Stop the service first. Run `login` to reconnect. |
+| `update` | Updates Sync.com’s WebDAV server executable to the current vendor release. Stop the service first and start it again afterward. To upgrade the Unraid plugin itself, install a newer `.plg`. |
+| `array-start` | Used by Unraid’s array startup hook. Starts WebDAV when autostart is enabled. |
+
+### Configuration examples
+
+Stop WebDAV, apply one configuration, then start it again.
+
+```bash
+sync-webdav-unraid stop
+
+# Default port, local access, and the full Sync Folder
+sync-webdav-unraid configure 4918 none ''
+
+# Or allow one LAN client and expose Vault
+# sync-webdav-unraid configure 4918 192.168.1.25 vault/
+
+# Or expose a specific folder to local clients
+# sync-webdav-unraid configure 4918 none 'Backups/Unraid/'
+
+sync-webdav-unraid start
+```
+
+Use `none` for local access, or enter a comma-separated list of trusted IP addresses or CIDR blocks. WebDAV uses plain HTTP, so keep the listener off the public internet.
+
 ## Maintenance
 
 - `sync-webdav-unraid disable` stops the service and turns off array autostart.
