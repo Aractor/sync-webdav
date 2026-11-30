@@ -85,4 +85,8 @@ Use `none` for local access, or enter a comma-separated list of trusted IP addre
 
 Run `python3 build.py` after editing the sources to regenerate the standalone manifest. Sync.com supplies its binary at installation time.
 
+## License
+
+The plugin code, documentation, and generated `.plg` are licensed under the [MIT License](LICENSE). The Sync.com WebDAV server is downloaded at installation and is governed by Sync.com’s terms.
+
 [Sync.com WebDAV Guide for Linux](https://help.sync.com/hc/en-us/articles/51295382529043-WebDAV-Guide-for-Linux)
