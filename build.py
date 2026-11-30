@@ -55,10 +55,12 @@ manifest = f"""<?xml version="1.0" encoding="UTF-8"?>
 {license_text}
 -->
 <PLUGIN name="sync-webdav-unraid" author="Aractor" icon="{ICON}"
-        version="2026.11.29c" min="7.0.0" launch="Settings/SyncWebDAV">
+        version="2026.11.29d" min="7.0.0" launch="Settings/SyncWebDAV">
 
 <!-- Show release notes in Unraid's plugin manager. -->
 <CHANGES>
+###2026.11.29d
+- Detect the WebDAV server by executable path so status and stop work when its process is named MainThread.
 ###2026.11.29c
 - Bundle a custom icon for Installed Plugins.
 ###2026.11.29b
