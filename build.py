@@ -29,8 +29,10 @@ def lifecycle_script(content, method="install"):
 
 
 manifest = """<?xml version="1.0" encoding="UTF-8"?>
-<PLUGIN name="sync-webdav-unraid" version="2026.11.29" min="7.0.0" launch="Settings/SyncWebDAV">
+<PLUGIN name="sync-webdav-unraid" version="2026.11.29a" min="7.0.0" launch="Settings/SyncWebDAV">
 <CHANGES>
+###2026.11.29a
+- Fix startup readiness detection with Sync WebDAV v1.2.2.
 ###2026.11.29
 - Initial Sync.com WebDAV integration.
 </CHANGES>
