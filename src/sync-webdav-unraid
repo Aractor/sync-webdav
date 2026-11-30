@@ -34,8 +34,21 @@ account_ok() {
     [[ $entry == *":$data:/bin/false" ]]
 }
 
+service_pids() {
+    account_ok || return 1
+    local pid executable vendor_path
+    vendor_path=$(readlink -f -- "$vendor") || return 1
+    # The vendor can rename its main thread, so match the executable instead.
+    while IFS= read -r pid; do
+        executable=$(readlink -- "/proc/$pid/exe") || continue
+        if [[ ${executable% (deleted)} == "$vendor_path" ]]; then
+            printf '%s\n' "$pid"
+        fi
+    done < <(pgrep -u "$service_user")
+}
+
 running() {
-    account_ok && pgrep -u "$service_user" -x sync-webdav >/dev/null
+    [[ -n $(service_pids) ]]
 }
 
 as_service() {
@@ -133,8 +146,11 @@ validate_config() {
 }
 
 stop_service() {
-    running || return 0
-    pkill -TERM -u "$service_user" -x sync-webdav || true
+    local pid
+    while IFS= read -r pid; do
+        [[ -n $pid ]] || return 0
+        kill -TERM "$pid" 2>/dev/null || true
+    done <<< "$(service_pids)"
     for ((attempt = 0; attempt < 50; attempt++)); do
         running || return 0
         sleep 0.2
