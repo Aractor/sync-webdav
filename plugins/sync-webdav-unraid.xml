@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Plugin>
+  <Name>Sync.com WebDAV for Unraid</Name>
+  <Overview>Runs Sync.com’s official WebDAV server on Unraid so clients such as Rclone can access your Sync files. This independent integration supports Unraid 7 and requires headless Sync.com sign-in from the Unraid terminal. WebDAV access is local-only by default.</Overview>
+  <PluginURL>https://github.com/Aractor/sync-webdav/releases/latest/download/sync-webdav-unraid.plg</PluginURL>
+  <PluginAuthor>Aractor</PluginAuthor>
+  <Support>https://github.com/Aractor/sync-webdav/issues</Support>
+  <Project>https://github.com/Aractor/sync-webdav</Project>
+  <ReadMe>https://raw.githubusercontent.com/Aractor/sync-webdav/main/README.md</ReadMe>
+  <Category>Tools:Utilities</Category>
+  <Icon>https://raw.githubusercontent.com/Aractor/sync-webdav/main/src/images/sync-webdav-unraid.png</Icon>
+  <License>MIT</License>
+</Plugin>
