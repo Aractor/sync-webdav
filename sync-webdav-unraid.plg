@@ -29,10 +29,12 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 -->
 <PLUGIN name="sync-webdav-unraid" author="Aractor" icon="sync-webdav-unraid.png"
-        version="2026.11.29c" min="7.0.0" launch="Settings/SyncWebDAV">
+        version="2026.11.29d" min="7.0.0" launch="Settings/SyncWebDAV">
 
 <!-- Show release notes in Unraid's plugin manager. -->
 <CHANGES>
+###2026.11.29d
+- Detect the WebDAV server by executable path so status and stop work when its process is named MainThread.
 ###2026.11.29c
 - Bundle a custom icon for Installed Plugins.
 ###2026.11.29b
@@ -45,7 +47,7 @@ SOFTWARE.
 
 <!-- Install the command for sign-in, configuration, and service control. -->
 <FILE Name="/usr/local/emhttp/plugins/sync-webdav-unraid/scripts/sync-webdav-unraid" Mode="0755">
-<SHA256>4229eb6ff8671a6d698eafd30f94607009304871e883133450bd66083f8738cc</SHA256>
+<SHA256>5f05e064a2a143052c0b20f39b253812b0025468f8cb6998fd2c78e099518ef5</SHA256>
 <INLINE>#!/bin/bash
 set -euo pipefail
 umask 077
@@ -82,8 +84,21 @@ account_ok() {
     [[ $entry == *":$data:/bin/false" ]]
 }
 
+service_pids() {
+    account_ok || return 1
+    local pid executable vendor_path
+    vendor_path=$(readlink -f -- "$vendor") || return 1
+    # The vendor can rename its main thread, so match the executable instead.
+    while IFS= read -r pid; do
+        executable=$(readlink -- "/proc/$pid/exe") || continue
+        if [[ ${executable% (deleted)} == "$vendor_path" ]]; then
+            printf '%s\n' "$pid"
+        fi
+    done &lt; &lt;(pgrep -u "$service_user")
+}
+
 running() {
-    account_ok &amp;&amp; pgrep -u "$service_user" -x sync-webdav &gt;/dev/null
+    [[ -n $(service_pids) ]]
 }
 
 as_service() {
@@ -181,8 +196,11 @@ validate_config() {
 }
 
 stop_service() {
-    running || return 0
-    pkill -TERM -u "$service_user" -x sync-webdav || true
+    local pid
+    while IFS= read -r pid; do
+        [[ -n $pid ]] || return 0
+        kill -TERM "$pid" 2&gt;/dev/null || true
+    done &lt;&lt;&lt; "$(service_pids)"
     for ((attempt = 0; attempt &lt; 50; attempt++)); do
         running || return 0
         sleep 0.2
