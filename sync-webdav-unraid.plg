@@ -28,11 +28,15 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 -->
-<PLUGIN name="sync-webdav-unraid" author="Aractor" icon="sync-webdav-unraid.png"
-        version="2026.11.29d" min="7.0.0" launch="Settings/SyncWebDAV">
+<PLUGIN name="sync-webdav-unraid" author="Aractor" icon="sync-webdav.png"
+        version="2026.11.29f" min="7.0.0" launch="Settings/SyncWebDAV">
 
 <!-- Show release notes in Unraid's plugin manager. -->
 <CHANGES>
+###2026.11.29f
+- Fix PNG decoding during plugin installation.
+###2026.11.29e
+- Install the custom icon at the plugin root for compatibility with the Plugins page.
 ###2026.11.29d
 - Detect the WebDAV server by executable path so status and stop work when its process is named MainThread.
 ###2026.11.29c
@@ -314,9 +318,9 @@ Icon="cloud"
 </FILE>
 
 <!-- Install the icon shown in Installed Plugins. -->
-<FILE Name="/usr/local/emhttp/plugins/sync-webdav-unraid/images/sync-webdav-unraid.png" Mode="0644">
+<FILE Name="/usr/local/emhttp/plugins/sync-webdav-unraid/sync-webdav.png" Mode="0644" Type="base64">
 <SHA256>c3c4cf1a64299b0f0ff14684371d65cb96cf06218f402c1588e3e1a25afa66c6</SHA256>
-<INLINE Type="base64">
+<INLINE>
 iVBORw0KGgoAAAANSUhEUgAAAIAAAACACAYAAADDPmHLAAAAAXNSR0IArs4c6QAAAERlWElmTU0A
 KgAAAAgAAYdpAAQAAAABAAAAGgAAAAAAA6ABAAMAAAABAAEAAKACAAQAAAABAAAAgKADAAQAAAAB
 AAAAgAAAAABIjgR3AAAq7UlEQVR4Ae19CZgdxXXuqe67zIxWtIAQWpCE2MRi62EDBoHY/IHBTvBH
