@@ -1,2 +1,46 @@
-# sync-webdav
-Installs Sync.com’s official Linux WebDAV server and runs it under a dedicated account.
+# Sync.com WebDAV for Unraid
+
+This plugin installs Sync.com’s official Linux WebDAV server and runs it under a dedicated account. It targets Unraid 7 on x86-64 and uses the `appdata` user share for the Sync session, executable, and temporary upload files. Start the array and make sure the `appdata` share exists before setup. Keep that share private.
+
+## Install and sign in
+
+Copy [`sync-webdav-unraid.plg`](sync-webdav-unraid.plg) to your server, keeping the filename. From the Unraid root terminal, run the following with the actual path to the file.
+
+```sh
+plugin install /path/to/sync-webdav-unraid.plg
+sync-webdav-unraid login
+sync-webdav-unraid enable
+```
+
+During login, open the Sync.com URL in your browser and paste the authorization code into the Unraid terminal. Save the generated WebDAV password when it appears. The plugin downloads the vendor binary during installation if the array and `appdata` are already available, or on first login otherwise.
+
+Connect a WebDAV client running on Unraid to `http://127.0.0.1:4918/` with username `sync` and the generated password. To verify authenticated access, run the following from the server. Curl prompts for the password. A successful folder listing returns HTTP 207.
+
+```sh
+curl --noproxy '*' --user sync -X PROPFIND -H 'Depth: 1' -i http://127.0.0.1:4918/
+```
+
+The Settings page displays status and setup commands. `sync-webdav-unraid status` and `sync-webdav-unraid logs` show the current state and the most recent startup log. Stop and start the array to check autostart after setup.
+
+## Network access and scope
+
+The defaults are port `4918`, local-only access, and the Sync Folder. The example below exposes Vault to clients on the specified subnet. Substitute the IP address or subnet you trust. WebDAV uses plain HTTP, so keep the port off the public internet.
+
+```sh
+sync-webdav-unraid stop
+sync-webdav-unraid configure 4918 192.168.1.0/24 vault/
+sync-webdav-unraid start
+```
+
+LAN clients use `http://UNRAID_IP:4918/`. Use an empty scope (`''`) for the Sync Folder or a path such as `'Backups/Unraid/'` for a subfolder. Use `none` to return to local-only access. WebDAV clients can use the endpoint directly. A filesystem mount requires a separate client such as Rclone.
+
+## Maintenance
+
+- `sync-webdav-unraid disable` stops the service and turns off array autostart.
+- Stop the service before running `sync-webdav-unraid reset-password`, `sync-webdav-unraid logout`, or `sync-webdav-unraid update`. Start it again after rotating credentials or updating.
+- Remove the plugin from the Unraid Plugins page or run `plugin remove sync-webdav-unraid.plg`. Removal stops the service and preserves the local Sync profile in `/mnt/user/appdata/sync-webdav-unraid` and its settings and service account UID in `/boot/config/plugins/sync-webdav-unraid` for reinstall.
+- Back up both directories together if moving the setup, and protect the backup as it contains saved session data.
+
+Run `python3 build.py` after editing the sources to regenerate the standalone manifest. Sync.com supplies its binary at installation time.
+
+[Sync.com WebDAV Guide for Linux](https://help.sync.com/hc/en-us/articles/51295382529043-WebDAV-Guide-for-Linux)
