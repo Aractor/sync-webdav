@@ -1,3 +1,9 @@
+# Check Sync.com’s public WebDAV release manifest daily or on manual request.
+# For each version newer than LAST_TESTED_VERSION, open one tracking issue and
+# assign it to Aractor. Existing issues, including closed issues, prevent duplicates.
+# Update LAST_TESTED_VERSION after testing a newer upstream version on Unraid.
+# The workflow only reports releases. It does not install or publish updates.
+
 name: Check Sync.com WebDAV version
 
 # Update this after validating a new upstream version on Unraid.
