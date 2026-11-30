@@ -1,11 +1,13 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<PLUGIN name="sync-webdav-unraid" version="2026.11.29" min="7.0.0" launch="Settings/SyncWebDAV">
+<PLUGIN name="sync-webdav-unraid" version="2026.11.29a" min="7.0.0" launch="Settings/SyncWebDAV">
 <CHANGES>
+###2026.11.29a
+- Fix startup readiness detection with Sync WebDAV v1.2.2.
 ###2026.11.29
 - Initial Sync.com WebDAV integration.
 </CHANGES>
 <FILE Name="/usr/local/emhttp/plugins/sync-webdav-unraid/scripts/sync-webdav-unraid" Mode="0755">
-<SHA256>078d7f5a9f9628ff45c91b185514b5fdf7bca33b21a170127ecaf4f2ad252b16</SHA256>
+<SHA256>4229eb6ff8671a6d698eafd30f94607009304871e883133450bd66083f8738cc</SHA256>
 <INLINE>#!/bin/bash
 set -euo pipefail
 umask 077
@@ -164,8 +166,11 @@ start_service() {
     local launcher=$! code
     for ((attempt = 0; attempt &lt; 40; attempt++)); do
         kill -0 "$launcher" 2&gt;/dev/null || break
-        if running &amp;&amp; code=$(curl --noproxy '*' -sI --max-time 1 -o /dev/null \
-            -w '%{http_code}' "http://127.0.0.1:$port/") &amp;&amp; [[ $code == 401 ]]; then
+        # Authentication and method handling can vary by vendor release.
+        # The authenticated PROPFIND check is separate from listener readiness.
+        if code=$(curl --noproxy '*' -sS --max-time 1 -o /dev/null \
+            -w '%{http_code}' "http://127.0.0.1:$port/" 2&gt;/dev/null) &amp;&amp;
+            [[ $code =~ ^[234][0-9]{2}$ ]] &amp;&amp; kill -0 "$launcher" 2&gt;/dev/null; then
             echo "Sync WebDAV is ready on port $port."
             return 0
         fi
