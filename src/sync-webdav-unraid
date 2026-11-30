@@ -1,0 +1,225 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+
+service_user=syncwebdav
+data=/mnt/user/appdata/sync-webdav-unraid
+vendor="$data/.sync-webdav/bin/sync-webdav"
+config=/boot/config/plugins/sync-webdav-unraid
+log=/var/log/sync-webdav-unraid.log
+
+fail() { echo "$*" >&2; exit 1; }
+
+usage() {
+    cat <<'USAGE'
+Usage: sync-webdav-unraid COMMAND
+  install                   Download the official Sync WebDAV binary
+  login                     Sign in through Sync.com and save the profile
+  configure PORT ALLOW SCOPE
+                            Set port, allowed IPs, and scope while stopped
+                            Examples: 4918 none ''   or   4918 192.168.1.0/24 vault/
+  enable | disable          Start/stop the service and set array autostart
+  start | stop              Start or stop for this array session
+  status | logs             Show service state or recent server output
+  reset-password | logout   Manage the saved profile while stopped
+  update                    Install the current vendor release while stopped
+USAGE
+}
+
+[[ ${EUID} == 0 ]] || fail "Run this command from the Unraid root terminal."
+
+account_ok() {
+    local entry
+    entry=$(getent passwd "$service_user") || return 1
+    [[ $entry == *":$data:/bin/false" ]]
+}
+
+running() {
+    account_ok && pgrep -u "$service_user" -x sync-webdav >/dev/null
+}
+
+as_service() {
+    runuser -u "$service_user" -- "$@" 9>&-
+}
+
+prepare() {
+    mountpoint -q /mnt/user && [[ -d /mnt/user/appdata ]] ||
+        fail "Start the array and make the appdata user share available first."
+    [[ ! -L $data ]] || fail "The data directory must not be a symbolic link."
+    local uid uid_args=()
+    if [[ -f $config/uid ]]; then
+        uid=$(cat -- "$config/uid")
+        [[ $uid =~ ^[1-9][0-9]{0,8}$ ]] || fail "Invalid saved service account UID."
+        uid_args=(-u "$uid")
+    elif [[ -e $data ]]; then
+        fail "Data directory exists without a saved service account UID: $data"
+    fi
+    if ! getent passwd "$service_user" >/dev/null; then
+        useradd -M -g users -d "$data" -s /bin/false "${uid_args[@]}" "$service_user"
+    fi
+    account_ok || fail "The service account $service_user already exists with a different configuration."
+    if [[ -f $config/uid ]]; then
+        [[ $(id -u "$service_user") == "$uid" ]] || fail "The service account UID has changed."
+    else
+        mkdir -p -- "$config"
+        id -u "$service_user" > "$config/uid"
+    fi
+    if [[ ! -d $data ]]; then
+        install -d -m 0700 -o "$service_user" -g users -- "$data"
+    fi
+    [[ $(stat -c '%u:%a' -- "$data") == "$(id -u "$service_user"):700" ]] ||
+        fail "The data directory must belong to $service_user and have mode 0700."
+    (cd "$data" && as_service mkdir -p -- upload-tmp)
+}
+
+install_vendor() {
+    [[ -x $vendor ]] && return 0
+    local installer
+    installer=$(mktemp)
+    if ! curl -fLsS --proto '=https' --proto-redir '=https' --max-time 60 \
+        https://www10.sync.com/download/webdav/install.sh -o "$installer"; then
+        rm -f -- "$installer"
+        fail "Could not download the installer from Sync.com."
+    fi
+    if ! (cd "$data" && timeout 120 runuser -u "$service_user" -- /bin/sh < "$installer" 9>&-); then
+        rm -f -- "$installer"
+        fail "The official Sync WebDAV installer failed."
+    fi
+    rm -f -- "$installer"
+    [[ -x $vendor ]] || fail "The installer did not create $vendor."
+    as_service "$vendor" --version
+}
+
+load_config() {
+    port=4918
+    allow=none
+    scope=
+    if [[ -f $config/settings ]]; then
+        {
+            IFS= read -r port
+            IFS= read -r allow
+            IFS= read -r scope
+        } < "$config/settings" || fail "Invalid settings file. Run configure to replace it."
+    fi
+    validate_config
+}
+
+validate_config() {
+    local addresses address ip prefix
+    [[ $port =~ ^[1-9][0-9]{0,4}$ ]] && (( port <= 65535 )) ||
+        fail "Port must be a number between 1 and 65535."
+    [[ $scope != *[[:cntrl:]]* ]] || fail "The scope contains a control character."
+    [[ $allow == none ]] && return 0
+    [[ $allow != ,* && $allow != *, && $allow != *,,* ]] ||
+        fail "Use a comma-separated list of IP addresses or CIDR blocks."
+    IFS=, read -ra addresses <<< "$allow"
+    for address in "${addresses[@]}"; do
+        [[ $address =~ ^([0-9A-Fa-f:.]+)(/([0-9]{1,3}))?$ ]] ||
+            fail "Use none or a comma-separated list of IP addresses or CIDR blocks."
+        ip=${BASH_REMATCH[1]} prefix=${BASH_REMATCH[3]}
+        php -r 'exit(filter_var($argv[1], FILTER_VALIDATE_IP) === false ? 1 : 0);' -- "$ip" ||
+            fail "Invalid IP address: $ip"
+        if [[ -n $prefix ]]; then
+            if [[ $ip == *:* ]]; then
+                (( 10#$prefix >= 112 && 10#$prefix <= 128 )) ||
+                    fail "IPv6 prefixes must be between /112 and /128."
+            else
+                (( 10#$prefix >= 16 && 10#$prefix <= 32 )) ||
+                    fail "IPv4 prefixes must be between /16 and /32."
+            fi
+        fi
+    done
+    [[ ${#addresses[@]} -gt 0 ]] || fail "Use none for local-only access."
+}
+
+stop_service() {
+    running || return 0
+    pkill -TERM -u "$service_user" -x sync-webdav || true
+    for ((attempt = 0; attempt < 50; attempt++)); do
+        running || return 0
+        sleep 0.2
+    done
+    fail "Sync WebDAV did not stop. Check the log before retrying."
+}
+
+start_service() {
+    prepare
+    running && return 0
+    [[ -x $vendor ]] || fail "Run sync-webdav-unraid login first."
+    load_config
+    local args=(--port "$port" --allow-from "$allow" --upload-temp-dir "$data/upload-tmp")
+    [[ -z $scope ]] || args+=(--mount "$scope")
+    [[ -z $(ss -H -ltn "sport = :$port") ]] || fail "Port $port is already in use."
+    # Each start replaces the previous session log. Keep it root-readable only.
+    (cd "$data" && exec nohup runuser -u "$service_user" -- "$vendor" "${args[@]}") \
+        </dev/null >"$log" 2>&1 9>&- &
+    local launcher=$! code
+    for ((attempt = 0; attempt < 40; attempt++)); do
+        kill -0 "$launcher" 2>/dev/null || break
+        if running && code=$(curl --noproxy '*' -sI --max-time 1 -o /dev/null \
+            -w '%{http_code}' "http://127.0.0.1:$port/") && [[ $code == 401 ]]; then
+            echo "Sync WebDAV is ready on port $port."
+            return 0
+        fi
+        sleep 0.25
+    done
+    if kill -0 "$launcher" 2>/dev/null; then
+        kill -TERM "$launcher" 2>/dev/null || true
+    fi
+    stop_service
+    fail "Sync WebDAV did not become ready. Run sync-webdav-unraid logs for details."
+}
+
+case ${1:-help} in
+    help|-h|--help) usage; exit 0 ;;
+    status)
+        if running; then echo "Running"; else echo "Stopped"; fi
+        if [[ -f $config/enabled ]]; then echo "Array autostart enabled"; else echo "Array autostart disabled"; fi
+        exit 0 ;;
+    logs) [[ -f $log ]] || fail "No log for this boot."; tail -n 60 -- "$log"; exit 0 ;;
+esac
+
+exec 9>/var/run/sync-webdav-unraid.lock
+flock -w 5 9 || fail "Another Sync WebDAV operation is in progress."
+
+case $1 in
+    install) prepare; install_vendor ;;
+    login|reset-password|logout|update)
+        running && fail "Stop Sync WebDAV before running $1."
+        prepare
+        case $1 in
+            login) install_vendor; command_args=(login --headless) ;;
+            reset-password) command_args=(credentials --reset --headless) ;;
+            logout) command_args=(logout) ;;
+            update) command_args=(update) ;;
+        esac
+        [[ -x $vendor ]] || fail "Run sync-webdav-unraid login first."
+        cd "$data"
+        as_service "$vendor" "${command_args[@]}"
+        ;;
+    configure)
+        [[ $# == 4 ]] || fail "Usage: sync-webdav-unraid configure PORT ALLOW SCOPE"
+        running && fail "Stop Sync WebDAV before changing settings."
+        port=$2 allow=$3 scope=$4
+        validate_config
+        mkdir -p -- "$config"
+        settings_tmp=$(mktemp "$config/settings.XXXXXX")
+        printf '%s\n' "$port" "$allow" "$scope" > "$settings_tmp"
+        mv -f -- "$settings_tmp" "$config/settings"
+        ;;
+    start) start_service ;;
+    stop) stop_service ;;
+    enable)
+        start_service
+        mkdir -p -- "$config"
+        touch -- "$config/enabled"
+        ;;
+    disable)
+        rm -f -- "$config/enabled"
+        stop_service
+        ;;
+    array-start)
+        if [[ -f $config/enabled ]]; then start_service; fi
+        ;;
+    *) usage >&2; exit 1 ;;
+esac
