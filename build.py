@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parent
 PLUGIN = "/usr/local/emhttp/plugins/sync-webdav-unraid"
 COMMAND = f"{PLUGIN}/scripts/sync-webdav-unraid"
 LINK = "/usr/local/sbin/sync-webdav-unraid"
-ICON = "sync-webdav-unraid.png"
+ICON = "sync-webdav.png"
 
 
 def inline(script):
@@ -55,10 +55,14 @@ manifest = f"""<?xml version="1.0" encoding="UTF-8"?>
 {license_text}
 -->
 <PLUGIN name="sync-webdav-unraid" author="Aractor" icon="{ICON}"
-        version="2026.11.29d" min="7.0.0" launch="Settings/SyncWebDAV">
+        version="2026.11.29f" min="7.0.0" launch="Settings/SyncWebDAV">
 
 <!-- Show release notes in Unraid's plugin manager. -->
 <CHANGES>
+###2026.11.29f
+- Fix PNG decoding during plugin installation.
+###2026.11.29e
+- Install the custom icon at the plugin root for compatibility with the Plugins page.
 ###2026.11.29d
 - Detect the WebDAV server by executable path so status and stop work when its process is named MainThread.
 ###2026.11.29c
@@ -80,13 +84,13 @@ manifest += installed_file(
     f"{PLUGIN}/SyncWebDAV.page", "0644", (ROOT / "src/SyncWebDAV.page").read_text()
 )
 
-# Bundle the icon so a local .plg install can display it without a download.
-icon_data = (ROOT / "src" / "images" / ICON).read_bytes()
+# Install the icon at the plugin root for Unraid versions that use that URL.
+icon_data = (ROOT / "src" / "images" / "sync-webdav-unraid.png").read_bytes()
 manifest += (
     "\n<!-- Install the icon shown in Installed Plugins. -->\n"
-    f'<FILE Name="{PLUGIN}/images/{ICON}" Mode="0644">\n'
+    f'<FILE Name="{PLUGIN}/{ICON}" Mode="0644" Type="base64">\n'
     f"<SHA256>{sha256(icon_data).hexdigest()}</SHA256>\n"
-    f'<INLINE Type="base64">\n{encodebytes(icon_data).decode("ascii")}</INLINE>\n'
+    f'<INLINE>\n{encodebytes(icon_data).decode("ascii")}</INLINE>\n'
     "</FILE>\n"
 )
 
