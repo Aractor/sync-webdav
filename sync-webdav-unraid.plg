@@ -29,10 +29,13 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 -->
 <PLUGIN name="sync-webdav-unraid" author="Aractor" icon="sync-webdav.png"
-        version="2026.11.29f" min="7.0.0" launch="Settings/SyncWebDAV">
+        version="2026.11.29g" min="7.0.0" launch="Settings/SyncWebDAV"
+        pluginURL="https://github.com/Aractor/sync-webdav/releases/latest/download/sync-webdav-unraid.plg">
 
 <!-- Show release notes in Unraid's plugin manager. -->
 <CHANGES>
+###2026.11.29g
+- Enable Unraid update checks through GitHub Releases.
 ###2026.11.29f
 - Fix PNG decoding during plugin installation.
 ###2026.11.29e
