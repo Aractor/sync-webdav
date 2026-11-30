@@ -1,5 +1,9 @@
 name: Check Sync.com WebDAV version
 
+# Update this after validating a new upstream version on Unraid.
+env:
+  LAST_TESTED_VERSION: '1.2.2'
+
 on:
   schedule:
     - cron: '23 16 * * *'
@@ -18,7 +22,6 @@ jobs:
     timeout-minutes: 5
     env:
       GH_TOKEN: ${{ github.token }}
-      LAST_TESTED_VERSION: '1.2.2'
       MANIFEST_URL: https://www10.sync.com/download/webdav/latest.json
     steps:
       - name: Check the upstream manifest and report new versions
