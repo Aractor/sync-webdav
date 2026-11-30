@@ -18,6 +18,7 @@ PLUGIN = "/usr/local/emhttp/plugins/sync-webdav-unraid"
 COMMAND = f"{PLUGIN}/scripts/sync-webdav-unraid"
 LINK = "/usr/local/sbin/sync-webdav-unraid"
 ICON = "sync-webdav.png"
+RELEASE_URL = "https://github.com/Aractor/sync-webdav/releases/latest/download/sync-webdav-unraid.plg"
 
 
 def inline(script):
@@ -55,10 +56,13 @@ manifest = f"""<?xml version="1.0" encoding="UTF-8"?>
 {license_text}
 -->
 <PLUGIN name="sync-webdav-unraid" author="Aractor" icon="{ICON}"
-        version="2026.11.29f" min="7.0.0" launch="Settings/SyncWebDAV">
+        version="2026.11.29g" min="7.0.0" launch="Settings/SyncWebDAV"
+        pluginURL="{RELEASE_URL}">
 
 <!-- Show release notes in Unraid's plugin manager. -->
 <CHANGES>
+###2026.11.29g
+- Enable Unraid update checks through GitHub Releases.
 ###2026.11.29f
 - Fix PNG decoding during plugin installation.
 ###2026.11.29e
