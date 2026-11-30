@@ -1,0 +1,53 @@
+name: Check Sync.com WebDAV version
+
+on:
+  schedule:
+    - cron: '23 16 * * *'
+  workflow_dispatch:
+
+permissions:
+  issues: write
+
+concurrency:
+  group: sync-webdav-upstream-version
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      LAST_TESTED_VERSION: '1.2.2'
+      MANIFEST_URL: https://www10.sync.com/download/webdav/latest.json
+    steps:
+      - name: Check the upstream manifest and report new versions
+        shell: bash
+        run: |
+          latest=$(curl --fail --silent --show-error --location \
+            --proto '=https' --proto-redir '=https' --max-time 30 "$MANIFEST_URL" |
+            jq -er '.version | strings | select(test("^[0-9]+\\.[0-9]+\\.[0-9]+$"))')
+          highest=$(printf '%s\n' "$LAST_TESTED_VERSION" "$latest" | sort -V | tail -n 1)
+          if [[ "$latest" == "$LAST_TESTED_VERSION" || "$latest" != "$highest" ]]; then
+            echo "Upstream version $latest does not exceed the tested version $LAST_TESTED_VERSION."
+            exit 0
+          fi
+
+          title="Sync.com WebDAV $latest is available"
+          matching=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues?state=all&per_page=100" \
+            --jq '.[] | select(has("pull_request") | not) | .title' |
+            awk -v title="$title" '$0 == title { print }')
+          if [[ -n "$matching" ]]; then
+            echo "Version $latest already has a tracking issue."
+            exit 0
+          fi
+
+          gh issue create --repo "$GITHUB_REPOSITORY" --assignee Aractor \
+            --title "$title" --body "$(cat <<EOF
+          Sync.com’s [Linux WebDAV release manifest]($MANIFEST_URL) now reports **$latest**. The last tested upstream version is **$LAST_TESTED_VERSION**.
+
+          Test this version on Unraid and decide whether the plugin needs a change.
+
+          [Sync.com WebDAV release notes](https://help.sync.com/hc/en-us/articles/56948055184147-Release-Notes-WebDAV-Linux)
+          EOF
+          )"
