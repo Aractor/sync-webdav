@@ -7,6 +7,7 @@ array event hooks and install/remove scripts, and writes the resulting XML.
 Unraid runs the embedded scripts during installation, removal, and array events.
 """
 
+from base64 import encodebytes
 from hashlib import sha256
 from pathlib import Path
 from xml.sax.saxutils import escape
@@ -16,6 +17,7 @@ ROOT = Path(__file__).resolve().parent
 PLUGIN = "/usr/local/emhttp/plugins/sync-webdav-unraid"
 COMMAND = f"{PLUGIN}/scripts/sync-webdav-unraid"
 LINK = "/usr/local/sbin/sync-webdav-unraid"
+ICON = "sync-webdav-unraid.png"
 
 
 def inline(script):
@@ -52,11 +54,13 @@ manifest = f"""<?xml version="1.0" encoding="UTF-8"?>
 <!--
 {license_text}
 -->
-<PLUGIN name="sync-webdav-unraid" author="Aractor" icon="cloud"
-        version="2026.11.29b" min="7.0.0" launch="Settings/SyncWebDAV">
+<PLUGIN name="sync-webdav-unraid" author="Aractor" icon="{ICON}"
+        version="2026.11.29c" min="7.0.0" launch="Settings/SyncWebDAV">
 
 <!-- Show release notes in Unraid's plugin manager. -->
 <CHANGES>
+###2026.11.29c
+- Bundle a custom icon for Installed Plugins.
 ###2026.11.29b
 - Add the icon, author, and description for Installed Plugins.
 ###2026.11.29a
@@ -72,6 +76,16 @@ manifest += installed_file(COMMAND, "0755", (ROOT / "src/sync-webdav-unraid").re
 manifest += "\n<!-- Add the Settings page with status and setup instructions. -->\n"
 manifest += installed_file(
     f"{PLUGIN}/SyncWebDAV.page", "0644", (ROOT / "src/SyncWebDAV.page").read_text()
+)
+
+# Bundle the icon so a local .plg install can display it without a download.
+icon_data = (ROOT / "src" / "images" / ICON).read_bytes()
+manifest += (
+    "\n<!-- Install the icon shown in Installed Plugins. -->\n"
+    f'<FILE Name="{PLUGIN}/images/{ICON}" Mode="0644">\n'
+    f"<SHA256>{sha256(icon_data).hexdigest()}</SHA256>\n"
+    f'<INLINE Type="base64">\n{encodebytes(icon_data).decode("ascii")}</INLINE>\n'
+    "</FILE>\n"
 )
 
 # Provide the short description shown in the Installed Plugins list.
