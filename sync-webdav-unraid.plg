@@ -29,11 +29,19 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 -->
 <PLUGIN name="sync-webdav-unraid" author="Aractor" icon="sync-webdav.png"
-        version="2026.11.29g" min="7.0.0" launch="Settings/SyncWebDAV"
+        version="2026.12.03c" min="7.0.0" launch="Settings/SyncWebDAV"
         pluginURL="https://github.com/Aractor/sync-webdav/releases/latest/download/sync-webdav-unraid.plg">
 
 <!-- Show release notes in Unraid's plugin manager. -->
 <CHANGES>
+###2026.12.03c
+- Fix the mount check during plugin removal.
+###2026.12.03b
+- Run the verified Sync WebDAV uninstaller and remove the dedicated Unraid account and group.
+###2026.12.03a
+- Run the Sync WebDAV account in its own private group and migrate existing installs.
+###2026.12.03
+- Install the SHA-256-pinned Sync WebDAV 1.2.3 binary for the detected CPU.
 ###2026.11.29g
 - Enable Unraid update checks through GitHub Releases.
 ###2026.11.29f
@@ -54,23 +62,28 @@ SOFTWARE.
 
 <!-- Install the command for sign-in, configuration, and service control. -->
 <FILE Name="/usr/local/emhttp/plugins/sync-webdav-unraid/scripts/sync-webdav-unraid" Mode="0755">
-<SHA256>5f05e064a2a143052c0b20f39b253812b0025468f8cb6998fd2c78e099518ef5</SHA256>
+<SHA256>b79c0fd06d530385d903e0f78581f34792fd553797208f4623a21a8133ff6edc</SHA256>
 <INLINE>#!/bin/bash
 set -euo pipefail
 umask 077
 
 service_user=syncwebdav
+service_group=syncwebdav
 data=/mnt/user/appdata/sync-webdav-unraid
-vendor="$data/.sync-webdav/bin/sync-webdav"
+vendor=/usr/local/libexec/sync-webdav-unraid/sync-webdav
+legacy_vendor="$data/.sync-webdav/bin/sync-webdav"
+vendor_version=1.2.3
 config=/boot/config/plugins/sync-webdav-unraid
 log=/var/log/sync-webdav-unraid.log
+vendor_uninstaller="$config/vendor-install.sh"
+vendor_uninstaller_sha256=4ef1acee79f642e01f671458425ac434cb360a65e39cdae454f67cda47944be3
 
 fail() { echo "$*" &gt;&amp;2; exit 1; }
 
 usage() {
     cat &lt;&lt;'USAGE'
 Usage: sync-webdav-unraid COMMAND
-  install                   Download the official Sync WebDAV binary
+  install                   Restore the plugin’s pinned Sync WebDAV binary
   login                     Sign in through Sync.com and save the profile
   configure PORT ALLOW SCOPE
                             Set port, allowed IPs, and scope while stopped
@@ -78,8 +91,9 @@ Usage: sync-webdav-unraid COMMAND
   enable | disable          Start/stop the service and set array autostart
   start | stop              Start or stop for this array session
   status | logs             Show service state or recent server output
+  uninstall                 Remove the local Sync installation and service account
   reset-password | logout   Manage the saved profile while stopped
-  update                    Install the current vendor release while stopped
+  update                    Restore the pinned vendor binary while stopped
 USAGE
 }
 
@@ -93,12 +107,13 @@ account_ok() {
 
 service_pids() {
     account_ok || return 1
-    local pid executable vendor_path
-    vendor_path=$(readlink -f -- "$vendor") || return 1
+    local pid executable legacy_path
+    legacy_path=$(readlink -f -- "$legacy_vendor") || legacy_path=$legacy_vendor
     # The vendor can rename its main thread, so match the executable instead.
     while IFS= read -r pid; do
         executable=$(readlink -- "/proc/$pid/exe") || continue
-        if [[ ${executable% (deleted)} == "$vendor_path" ]]; then
+        if [[ ${executable% (deleted)} == "$vendor" ||
+              ${executable% (deleted)} == "$legacy_path" ]]; then
             printf '%s\n' "$pid"
         fi
     done &lt; &lt;(pgrep -u "$service_user")
@@ -112,53 +127,216 @@ as_service() {
     runuser -u "$service_user" -- "$@" 9&gt;&amp;-
 }
 
+appdata_available() {
+    mountpoint -q /mnt/user &amp;&amp; [[ -d /mnt/user/appdata ]]
+}
+
 prepare() {
-    mountpoint -q /mnt/user &amp;&amp; [[ -d /mnt/user/appdata ]] ||
-        fail "Start the array and make the appdata user share available first."
+    appdata_available || fail "Start the array and make the appdata user share available first."
     [[ ! -L $data ]] || fail "The data directory must not be a symbolic link."
-    local uid uid_args=()
+
+    local uid expected_uid uid_temp group_entry gid members existing=0
+    local user_args=(-M -g "$service_group" -d "$data" -s /bin/false)
     if [[ -f $config/uid ]]; then
         uid=$(cat -- "$config/uid")
         [[ $uid =~ ^[1-9][0-9]{0,8}$ ]] || fail "Invalid saved service account UID."
-        uid_args=(-u "$uid")
+        user_args+=(-u "$uid")
     elif [[ -e $data ]]; then
         fail "Data directory exists without a saved service account UID: $data"
     fi
-    if ! getent passwd "$service_user" &gt;/dev/null; then
-        useradd -M -g users -d "$data" -s /bin/false "${uid_args[@]}" "$service_user"
+    if getent passwd "$service_user" &gt;/dev/null; then
+        existing=1
+        account_ok || fail "The service account $service_user already exists with a different configuration."
+        expected_uid=$(id -u "$service_user")
+        [[ $expected_uid == "${uid:-}" ]] || fail "The service account UID does not match the saved UID."
     fi
-    account_ok || fail "The service account $service_user already exists with a different configuration."
-    if [[ -f $config/uid ]]; then
-        [[ $(id -u "$service_user") == "$uid" ]] || fail "The service account UID has changed."
-    else
+    if [[ -e $data ]]; then
+        [[ -d $data &amp;&amp; $(stat -c '%u:%a' -- "$data") == "$uid:700" ]] ||
+            fail "The data directory must belong to $service_user and have mode 0700."
+    fi
+
+    if ! getent group "$service_group" &gt;/dev/null; then
+        groupadd -r "$service_group"
+    elif [[ ! -f $config/uid ]]; then
+        fail "The group $service_group already exists without a saved service account UID."
+    fi
+    group_entry=$(getent group "$service_group")
+    IFS=: read -r _ _ gid members &lt;&lt;&lt; "$group_entry"
+    [[ $gid =~ ^[1-9][0-9]*$ &amp;&amp; ( -z $members || $members == "$service_user" ) ]] &amp;&amp;
+        getent group | awk -F: -v gid="$gid" -v group="$service_group" '
+            $3 == gid &amp;&amp; $1 != group { shared = 1 }
+            END { exit shared }
+        ' &amp;&amp;
+        getent passwd | awk -F: -v gid="$gid" -v user="$service_user" '
+            $4 == gid &amp;&amp; $1 != user { shared = 1 }
+            END { exit shared }
+        ' || fail "The group $service_group is shared with another account or group."
+
+    if (( ! existing )); then
         mkdir -p -- "$config"
-        id -u "$service_user" &gt; "$config/uid"
+        useradd "${user_args[@]}" "$service_user"
+        if [[ ! -f $config/uid ]]; then
+            uid=$(id -u "$service_user")
+            if ! uid_temp=$(mktemp "$config/uid.XXXXXX") ||
+                ! printf '%s\n' "$uid" &gt; "$uid_temp" ||
+                ! mv -fT -- "$uid_temp" "$config/uid"; then
+                [[ -z $uid_temp ]] || rm -f -- "$uid_temp"
+                userdel "$service_user"
+                fail "Could not save the service account UID."
+            fi
+        fi
+    elif [[ $(id -G "$service_user") != "$gid" ]]; then
+        # A running process keeps its old groups until it is restarted.
+        stop_service
+        usermod -g "$service_group" -G '' "$service_user"
     fi
+    [[ $(id -u "$service_user") == "$uid" &amp;&amp; $(id -G "$service_user") == "$gid" ]] ||
+        fail "The service account must use only the private $service_group group."
     if [[ ! -d $data ]]; then
-        install -d -m 0700 -o "$service_user" -g users -- "$data"
+        install -d -m 0700 -o "$service_user" -g "$service_group" -- "$data"
+    elif [[ $(stat -c '%g' -- "$data") != "$gid" ]]; then
+        chgrp -h -- "$service_group" "$data"
     fi
-    [[ $(stat -c '%u:%a' -- "$data") == "$(id -u "$service_user"):700" ]] ||
-        fail "The data directory must belong to $service_user and have mode 0700."
     (cd "$data" &amp;&amp; as_service mkdir -p -- upload-tmp)
 }
 
-install_vendor() {
-    [[ -x $vendor ]] &amp;&amp; return 0
-    local installer
-    installer=$(mktemp)
-    if ! curl -fLsS --proto '=https' --proto-redir '=https' --max-time 60 \
-        https://www10.sync.com/download/webdav/install.sh -o "$installer"; then
-        rm -f -- "$installer"
-        fail "Could not download the installer from Sync.com."
-    fi
-    if ! (cd "$data" &amp;&amp; timeout 120 runuser -u "$service_user" -- /bin/sh &lt; "$installer" 9&gt;&amp;-); then
-        rm -f -- "$installer"
-        fail "The official Sync WebDAV installer failed."
-    fi
-    rm -f -- "$installer"
-    [[ -x $vendor ]] || fail "The installer did not create $vendor."
-    as_service "$vendor" --version
+vendor_matches() {
+    [[ -f $1 &amp;&amp; ! -L $1 ]] &amp;&amp;
+        printf '%s  %s\n' "$2" "$1" | sha256sum --check --status
 }
+
+cache_vendor_uninstaller() (
+    if vendor_matches "$vendor_uninstaller" "$vendor_uninstaller_sha256"; then
+        return 0
+    fi
+
+    local staged
+    mkdir -p -- "$config"
+    staged=$(mktemp "$vendor_uninstaller.XXXXXX")
+    trap 'rm -f -- "$staged"' EXIT
+    curl -fLsS --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 60 \
+        https://www10.sync.com/download/webdav/install.sh -o "$staged" ||
+        fail "Could not download the Sync WebDAV uninstaller."
+    vendor_matches "$staged" "$vendor_uninstaller_sha256" ||
+        fail "SHA-256 verification failed for the Sync WebDAV uninstaller."
+    mv -fT -- "$staged" "$vendor_uninstaller"
+)
+
+uninstall_vendor() {
+    local mounts mount path
+    mounts=$(findmnt --raw --noheadings --output TARGET) ||
+        fail "Could not check for mounts in the Sync WebDAV directories."
+    while IFS= read -r mount; do
+        case $mount in
+            "$data"|"$data/"*|"${vendor%/*}"|"${vendor%/*}/"*|            /usr/local/emhttp/plugins/sync-webdav-unraid|/usr/local/emhttp/plugins/sync-webdav-unraid/*)
+                fail "Unmount $mount before removing Sync WebDAV."
+                ;;
+        esac
+    done &lt;&lt;&lt; "$mounts"
+
+    # A stopped array hides the saved profile. Leave removal available for retry.
+    if ! appdata_available; then
+        if [[ -e $config/uid ]] || getent passwd "$service_user" &gt;/dev/null ||
+            getent group "$service_group" &gt;/dev/null; then
+            fail "Start the array before removing Sync WebDAV so its local profile can be uninstalled."
+        fi
+        return 0
+    fi
+
+    for path in "$data" "$data/.sync-webdav" "$data/.config" "$data/.config/sync-webdav" \
+        "$data/.config/fish" "$data/.config/fish/conf.d" "$data/upload-tmp"; do
+        [[ ! -L $path ]] || fail "Refusing to uninstall through a symbolic link: $path"
+    done
+    for path in "$data"/.{bashrc,zshrc,profile}.sync-webdav-bak; do
+        [[ ! -e $path &amp;&amp; ! -L $path ]] || fail "Move $path before removing Sync WebDAV."
+    done
+
+    # Validate the saved identity and use only its private primary group.
+    prepare
+    stop_service
+    local uid
+    uid=$(id -u "$service_user")
+    if pgrep -u "$uid" &gt;/dev/null; then
+        fail "Stop the remaining processes owned by $service_user before removing Sync WebDAV."
+    fi
+
+    cache_vendor_uninstaller
+    # The OS account and plugin files are managed here. The vendor script purges
+    # the dedicated home's legacy installation, profiles, and WebDAV passwords.
+    (cd "$data" &amp;&amp; as_service env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME="$data" \
+        XDG_CONFIG_HOME="$data/.config" TMPDIR="$data/upload-tmp" \
+        /bin/sh -s -- --uninstall &lt; "$vendor_uninstaller") ||
+        fail "Sync's uninstaller failed. The service account was kept for retry."
+
+    userdel "$service_user"
+    if getent passwd "$service_user" &gt;/dev/null; then
+        fail "The service account $service_user still exists."
+    fi
+    if getent group "$service_group" &gt;/dev/null; then
+        groupdel "$service_group"
+    fi
+    if getent group "$service_group" &gt;/dev/null; then
+        fail "The service group $service_group still exists."
+    fi
+    rm -f -- "$config/enabled"
+}
+
+install_vendor() (
+    local cpu arch digest asset cache staged cache_temp= download=0 restart=0
+    cpu=$(uname -m)
+    case $cpu in
+        x86_64|amd64)
+            arch=x64
+            digest=06ed8cdac620e3f1730ee35ce352446164d2b30f2e753a3eb78188f7117d2fd5
+            ;;
+        aarch64|arm64)
+            arch=arm64
+            digest=e8a4923c71a4332bff0f636230c238824a19b6bcb444988b55e9f198abd3570a
+            ;;
+        *) fail "Unsupported CPU architecture: $cpu. Sync WebDAV requires x86-64 or ARM64." ;;
+    esac
+
+    if [[ -x $vendor ]] &amp;&amp; vendor_matches "$vendor" "$digest"; then
+        return 0
+    fi
+
+    asset="sync-webdav-$vendor_version-$arch"
+    cache="$config/$asset"
+    install -d -m 0755 -- "${vendor%/*}"
+    staged=$(mktemp "$vendor.XXXXXX")
+    trap 'rm -f -- "$staged"; if [[ -n $cache_temp ]]; then rm -f -- "$cache_temp"; fi' EXIT
+
+    if vendor_matches "$cache" "$digest"; then
+        cp -- "$cache" "$staged"
+    else
+        download=1
+        echo "Downloading Sync WebDAV $vendor_version for $arch."
+        curl -fLsS --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 600 \
+            "https://www10.sync.com/download/webdav/linux/$asset" -o "$staged" ||
+            fail "Could not download Sync WebDAV $vendor_version for $arch."
+    fi
+    vendor_matches "$staged" "$digest" ||
+        fail "SHA-256 verification failed for $asset."
+
+    # Cache verified downloads on the boot drive for subsequent reboots.
+    if (( download )); then
+        mkdir -p -- "$config"
+        cache_temp=$(mktemp "$cache.XXXXXX")
+        cp -- "$staged" "$cache_temp"
+        mv -fT -- "$cache_temp" "$cache"
+    fi
+
+    chmod 0755 "$staged"
+    if running; then
+        stop_service
+        restart=1
+    fi
+    mv -fT -- "$staged" "$vendor"
+    echo "Installed Sync WebDAV $vendor_version for $arch."
+    if (( restart )); then
+        start_service
+    fi
+)
 
 load_config() {
     port=4918
@@ -218,11 +396,14 @@ stop_service() {
 start_service() {
     prepare
     running &amp;&amp; return 0
-    [[ -x $vendor ]] || fail "Run sync-webdav-unraid login first."
+    [[ -x $vendor ]] || fail "Reinstall the plugin to restore the pinned Sync WebDAV binary."
     load_config
     local args=(--port "$port" --allow-from "$allow" --upload-temp-dir "$data/upload-tmp")
     [[ -z $scope ]] || args+=(--mount "$scope")
     [[ -z $(ss -H -ltn "sport = :$port") ]] || fail "Port $port is already in use."
+    # Keep executable updates under the plugin's version and checksum pins.
+    (cd "$data" &amp;&amp; as_service "$vendor" update --auto off) ||
+        fail "Could not disable Sync WebDAV automatic updates."
     # Each start replaces the previous session log. Keep it root-readable only.
     (cd "$data" &amp;&amp; exec nohup runuser -u "$service_user" -- "$vendor" "${args[@]}") \
         &lt;/dev/null &gt;"$log" 2&gt;&amp;1 9&gt;&amp;- &amp;
@@ -259,17 +440,27 @@ exec 9&gt;/var/run/sync-webdav-unraid.lock
 flock -w 5 9 || fail "Another Sync WebDAV operation is in progress."
 
 case $1 in
-    install) prepare; install_vendor ;;
-    login|reset-password|logout|update)
+    install)
+        cache_vendor_uninstaller
+        install_vendor
+        if appdata_available; then
+            if running; then start_service; else prepare; fi
+        fi
+        ;;
+    uninstall) uninstall_vendor ;;
+    update)
+        running &amp;&amp; fail "Stop Sync WebDAV before running update."
+        install_vendor
+        ;;
+    login|reset-password|logout)
         running &amp;&amp; fail "Stop Sync WebDAV before running $1."
         prepare
         case $1 in
-            login) install_vendor; command_args=(login --headless) ;;
+            login) command_args=(login --headless) ;;
             reset-password) command_args=(credentials --reset --headless) ;;
             logout) command_args=(logout) ;;
-            update) command_args=(update) ;;
         esac
-        [[ -x $vendor ]] || fail "Run sync-webdav-unraid login first."
+        [[ -x $vendor ]] || fail "Reinstall the plugin to restore the pinned Sync WebDAV binary."
         cd "$data"
         as_service "$vendor" "${command_args[@]}"
         ;;
@@ -548,26 +739,25 @@ exec /usr/local/emhttp/plugins/sync-webdav-unraid/scripts/sync-webdav-unraid sto
 </INLINE>
 </FILE>
 
-<!-- Link the command and set up Sync WebDAV if appdata is available. -->
+<!-- Install the pinned vendor binary and link the service command. -->
 <FILE Run="/bin/bash" Method="install">
 <INLINE>
 set -e
+/usr/local/emhttp/plugins/sync-webdav-unraid/scripts/sync-webdav-unraid install
 ln -sfn /usr/local/emhttp/plugins/sync-webdav-unraid/scripts/sync-webdav-unraid /usr/local/sbin/sync-webdav-unraid
 if mountpoint -q /mnt/user &amp;&amp; [[ -d /mnt/user/appdata ]]; then
-    /usr/local/emhttp/plugins/sync-webdav-unraid/scripts/sync-webdav-unraid install || echo "Vendor download can be retried with sync-webdav-unraid login."
     /usr/local/emhttp/plugins/sync-webdav-unraid/scripts/sync-webdav-unraid array-start || echo "See sync-webdav-unraid logs for service startup details."
 fi
 echo "Start the array and run sync-webdav-unraid login to finish setup."
 </INLINE></FILE>
 
-<!-- Remove the plugin files while preserving the saved Sync profile. -->
+<!-- Uninstall Sync WebDAV, remove its account, and remove the plugin files. -->
 <FILE Run="/bin/bash" Method="remove">
 <INLINE>
 set -e
-if [[ -x /usr/local/emhttp/plugins/sync-webdav-unraid/scripts/sync-webdav-unraid ]]; then
-    /usr/local/emhttp/plugins/sync-webdav-unraid/scripts/sync-webdav-unraid disable
-fi
+/usr/local/emhttp/plugins/sync-webdav-unraid/scripts/sync-webdav-unraid uninstall
 rm -f -- /usr/local/sbin/sync-webdav-unraid
-rm -rf -- /usr/local/emhttp/plugins/sync-webdav-unraid
+rm -rf -- /usr/local/emhttp/plugins/sync-webdav-unraid /usr/local/libexec/sync-webdav-unraid
+rm -f -- /boot/config/plugins/sync-webdav-unraid/sync-webdav-* /boot/config/plugins/sync-webdav-unraid/vendor-install.sh
 </INLINE></FILE>
 </PLUGIN>
