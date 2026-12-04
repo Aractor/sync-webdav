@@ -29,11 +29,13 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 -->
 <PLUGIN name="sync-webdav-unraid" author="Aractor" icon="sync-webdav.png"
-        version="2026.11.29g" min="7.0.0" launch="Settings/SyncWebDAV"
+        version="2026.12.03" min="7.0.0" launch="Settings/SyncWebDAV"
         pluginURL="https://github.com/Aractor/sync-webdav/releases/latest/download/sync-webdav-unraid.plg">
 
 <!-- Show release notes in Unraid's plugin manager. -->
 <CHANGES>
+###2026.12.03
+- Install the SHA-256-pinned Sync WebDAV 1.2.3 binary for the detected CPU.
 ###2026.11.29g
 - Enable Unraid update checks through GitHub Releases.
 ###2026.11.29f
@@ -54,14 +56,16 @@ SOFTWARE.
 
 <!-- Install the command for sign-in, configuration, and service control. -->
 <FILE Name="/usr/local/emhttp/plugins/sync-webdav-unraid/scripts/sync-webdav-unraid" Mode="0755">
-<SHA256>5f05e064a2a143052c0b20f39b253812b0025468f8cb6998fd2c78e099518ef5</SHA256>
+<SHA256>1803e87278cae9c42ae4e33b3054798c9f2bf1dcdd0ce26c139b1e93c82003e2</SHA256>
 <INLINE>#!/bin/bash
 set -euo pipefail
 umask 077
 
 service_user=syncwebdav
 data=/mnt/user/appdata/sync-webdav-unraid
-vendor="$data/.sync-webdav/bin/sync-webdav"
+vendor=/usr/local/libexec/sync-webdav-unraid/sync-webdav
+legacy_vendor="$data/.sync-webdav/bin/sync-webdav"
+vendor_version=1.2.3
 config=/boot/config/plugins/sync-webdav-unraid
 log=/var/log/sync-webdav-unraid.log
 
@@ -70,7 +74,7 @@ fail() { echo "$*" &gt;&amp;2; exit 1; }
 usage() {
     cat &lt;&lt;'USAGE'
 Usage: sync-webdav-unraid COMMAND
-  install                   Download the official Sync WebDAV binary
+  install                   Restore the plugin’s pinned Sync WebDAV binary
   login                     Sign in through Sync.com and save the profile
   configure PORT ALLOW SCOPE
                             Set port, allowed IPs, and scope while stopped
@@ -79,7 +83,7 @@ Usage: sync-webdav-unraid COMMAND
   start | stop              Start or stop for this array session
   status | logs             Show service state or recent server output
   reset-password | logout   Manage the saved profile while stopped
-  update                    Install the current vendor release while stopped
+  update                    Restore the pinned vendor binary while stopped
 USAGE
 }
 
@@ -93,12 +97,13 @@ account_ok() {
 
 service_pids() {
     account_ok || return 1
-    local pid executable vendor_path
-    vendor_path=$(readlink -f -- "$vendor") || return 1
+    local pid executable legacy_path
+    legacy_path=$(readlink -f -- "$legacy_vendor") || legacy_path=$legacy_vendor
     # The vendor can rename its main thread, so match the executable instead.
     while IFS= read -r pid; do
         executable=$(readlink -- "/proc/$pid/exe") || continue
-        if [[ ${executable% (deleted)} == "$vendor_path" ]]; then
+        if [[ ${executable% (deleted)} == "$vendor" ||
+              ${executable% (deleted)} == "$legacy_path" ]]; then
             printf '%s\n' "$pid"
         fi
     done &lt; &lt;(pgrep -u "$service_user")
@@ -142,23 +147,67 @@ prepare() {
     (cd "$data" &amp;&amp; as_service mkdir -p -- upload-tmp)
 }
 
-install_vendor() {
-    [[ -x $vendor ]] &amp;&amp; return 0
-    local installer
-    installer=$(mktemp)
-    if ! curl -fLsS --proto '=https' --proto-redir '=https' --max-time 60 \
-        https://www10.sync.com/download/webdav/install.sh -o "$installer"; then
-        rm -f -- "$installer"
-        fail "Could not download the installer from Sync.com."
-    fi
-    if ! (cd "$data" &amp;&amp; timeout 120 runuser -u "$service_user" -- /bin/sh &lt; "$installer" 9&gt;&amp;-); then
-        rm -f -- "$installer"
-        fail "The official Sync WebDAV installer failed."
-    fi
-    rm -f -- "$installer"
-    [[ -x $vendor ]] || fail "The installer did not create $vendor."
-    as_service "$vendor" --version
+vendor_matches() {
+    [[ -f $1 &amp;&amp; ! -L $1 ]] &amp;&amp;
+        printf '%s  %s\n' "$2" "$1" | sha256sum --check --status
 }
+
+install_vendor() (
+    local cpu arch digest asset cache staged cache_temp= download=0 restart=0
+    cpu=$(uname -m)
+    case $cpu in
+        x86_64|amd64)
+            arch=x64
+            digest=06ed8cdac620e3f1730ee35ce352446164d2b30f2e753a3eb78188f7117d2fd5
+            ;;
+        aarch64|arm64)
+            arch=arm64
+            digest=e8a4923c71a4332bff0f636230c238824a19b6bcb444988b55e9f198abd3570a
+            ;;
+        *) fail "Unsupported CPU architecture: $cpu. Sync WebDAV requires x86-64 or ARM64." ;;
+    esac
+
+    if [[ -x $vendor ]] &amp;&amp; vendor_matches "$vendor" "$digest"; then
+        return 0
+    fi
+
+    asset="sync-webdav-$vendor_version-$arch"
+    cache="$config/$asset"
+    install -d -m 0755 -- "${vendor%/*}"
+    staged=$(mktemp "$vendor.XXXXXX")
+    trap 'rm -f -- "$staged"; if [[ -n $cache_temp ]]; then rm -f -- "$cache_temp"; fi' EXIT
+
+    if vendor_matches "$cache" "$digest"; then
+        cp -- "$cache" "$staged"
+    else
+        download=1
+        echo "Downloading Sync WebDAV $vendor_version for $arch."
+        curl -fLsS --proto '=https' --proto-redir '=https' --max-time 300 \
+            "https://www10.sync.com/download/webdav/linux/$asset" -o "$staged" ||
+            fail "Could not download Sync WebDAV $vendor_version for $arch."
+    fi
+    vendor_matches "$staged" "$digest" ||
+        fail "SHA-256 verification failed for $asset."
+
+    # Cache verified downloads on the boot drive for subsequent reboots.
+    if (( download )); then
+        mkdir -p -- "$config"
+        cache_temp=$(mktemp "$cache.XXXXXX")
+        cp -- "$staged" "$cache_temp"
+        mv -fT -- "$cache_temp" "$cache"
+    fi
+
+    chmod 0755 "$staged"
+    if running; then
+        stop_service
+        restart=1
+    fi
+    mv -fT -- "$staged" "$vendor"
+    echo "Installed Sync WebDAV $vendor_version for $arch."
+    if (( restart )); then
+        start_service
+    fi
+)
 
 load_config() {
     port=4918
@@ -218,11 +267,14 @@ stop_service() {
 start_service() {
     prepare
     running &amp;&amp; return 0
-    [[ -x $vendor ]] || fail "Run sync-webdav-unraid login first."
+    [[ -x $vendor ]] || fail "Reinstall the plugin to restore the pinned Sync WebDAV binary."
     load_config
     local args=(--port "$port" --allow-from "$allow" --upload-temp-dir "$data/upload-tmp")
     [[ -z $scope ]] || args+=(--mount "$scope")
     [[ -z $(ss -H -ltn "sport = :$port") ]] || fail "Port $port is already in use."
+    # Keep executable updates under the plugin's version and checksum pins.
+    (cd "$data" &amp;&amp; as_service "$vendor" update --auto off) ||
+        fail "Could not disable Sync WebDAV automatic updates."
     # Each start replaces the previous session log. Keep it root-readable only.
     (cd "$data" &amp;&amp; exec nohup runuser -u "$service_user" -- "$vendor" "${args[@]}") \
         &lt;/dev/null &gt;"$log" 2&gt;&amp;1 9&gt;&amp;- &amp;
@@ -259,17 +311,20 @@ exec 9&gt;/var/run/sync-webdav-unraid.lock
 flock -w 5 9 || fail "Another Sync WebDAV operation is in progress."
 
 case $1 in
-    install) prepare; install_vendor ;;
-    login|reset-password|logout|update)
+    install) install_vendor ;;
+    update)
+        running &amp;&amp; fail "Stop Sync WebDAV before running update."
+        install_vendor
+        ;;
+    login|reset-password|logout)
         running &amp;&amp; fail "Stop Sync WebDAV before running $1."
         prepare
         case $1 in
-            login) install_vendor; command_args=(login --headless) ;;
+            login) command_args=(login --headless) ;;
             reset-password) command_args=(credentials --reset --headless) ;;
             logout) command_args=(logout) ;;
-            update) command_args=(update) ;;
         esac
-        [[ -x $vendor ]] || fail "Run sync-webdav-unraid login first."
+        [[ -x $vendor ]] || fail "Reinstall the plugin to restore the pinned Sync WebDAV binary."
         cd "$data"
         as_service "$vendor" "${command_args[@]}"
         ;;
@@ -548,13 +603,13 @@ exec /usr/local/emhttp/plugins/sync-webdav-unraid/scripts/sync-webdav-unraid sto
 </INLINE>
 </FILE>
 
-<!-- Link the command and set up Sync WebDAV if appdata is available. -->
+<!-- Install the pinned vendor binary and link the service command. -->
 <FILE Run="/bin/bash" Method="install">
 <INLINE>
 set -e
+/usr/local/emhttp/plugins/sync-webdav-unraid/scripts/sync-webdav-unraid install
 ln -sfn /usr/local/emhttp/plugins/sync-webdav-unraid/scripts/sync-webdav-unraid /usr/local/sbin/sync-webdav-unraid
 if mountpoint -q /mnt/user &amp;&amp; [[ -d /mnt/user/appdata ]]; then
-    /usr/local/emhttp/plugins/sync-webdav-unraid/scripts/sync-webdav-unraid install || echo "Vendor download can be retried with sync-webdav-unraid login."
     /usr/local/emhttp/plugins/sync-webdav-unraid/scripts/sync-webdav-unraid array-start || echo "See sync-webdav-unraid logs for service startup details."
 fi
 echo "Start the array and run sync-webdav-unraid login to finish setup."
@@ -568,6 +623,7 @@ if [[ -x /usr/local/emhttp/plugins/sync-webdav-unraid/scripts/sync-webdav-unraid
     /usr/local/emhttp/plugins/sync-webdav-unraid/scripts/sync-webdav-unraid disable
 fi
 rm -f -- /usr/local/sbin/sync-webdav-unraid
-rm -rf -- /usr/local/emhttp/plugins/sync-webdav-unraid
+rm -rf -- /usr/local/emhttp/plugins/sync-webdav-unraid /usr/local/libexec/sync-webdav-unraid
+rm -f -- /boot/config/plugins/sync-webdav-unraid/sync-webdav-*
 </INLINE></FILE>
 </PLUGIN>

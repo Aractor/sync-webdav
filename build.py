@@ -56,11 +56,13 @@ manifest = f"""<?xml version="1.0" encoding="UTF-8"?>
 {license_text}
 -->
 <PLUGIN name="sync-webdav-unraid" author="Aractor" icon="{ICON}"
-        version="2026.11.29g" min="7.0.0" launch="Settings/SyncWebDAV"
+        version="2026.12.03" min="7.0.0" launch="Settings/SyncWebDAV"
         pluginURL="{RELEASE_URL}">
 
 <!-- Show release notes in Unraid's plugin manager. -->
 <CHANGES>
+###2026.12.03
+- Install the SHA-256-pinned Sync WebDAV 1.2.3 binary for the detected CPU.
 ###2026.11.29g
 - Enable Unraid update checks through GitHub Releases.
 ###2026.11.29f
@@ -119,12 +121,12 @@ manifest += installed_file(
 )
 
 # Add the install script that links the command and sets up the vendor server.
-manifest += "\n<!-- Link the command and set up Sync WebDAV if appdata is available. -->\n"
+manifest += "\n<!-- Install the pinned vendor binary and link the service command. -->\n"
 manifest += lifecycle_script(f"""
 set -e
+{COMMAND} install
 ln -sfn {COMMAND} {LINK}
 if mountpoint -q /mnt/user && [[ -d /mnt/user/appdata ]]; then
-    {COMMAND} install || echo "Vendor download can be retried with sync-webdav-unraid login."
     {COMMAND} array-start || echo "See sync-webdav-unraid logs for service startup details."
 fi
 echo "Start the array and run sync-webdav-unraid login to finish setup."
@@ -139,7 +141,8 @@ if [[ -x {COMMAND} ]]; then
     {COMMAND} disable
 fi
 rm -f -- {LINK}
-rm -rf -- {PLUGIN}
+rm -rf -- {PLUGIN} /usr/local/libexec/sync-webdav-unraid
+rm -f -- /boot/config/plugins/sync-webdav-unraid/sync-webdav-*
 """,
     method="remove",
 )
