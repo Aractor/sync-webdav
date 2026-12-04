@@ -29,11 +29,13 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 -->
 <PLUGIN name="sync-webdav-unraid" author="Aractor" icon="sync-webdav.png"
-        version="2026.12.03a" min="7.0.0" launch="Settings/SyncWebDAV"
+        version="2026.12.03b" min="7.0.0" launch="Settings/SyncWebDAV"
         pluginURL="https://github.com/Aractor/sync-webdav/releases/latest/download/sync-webdav-unraid.plg">
 
 <!-- Show release notes in Unraid's plugin manager. -->
 <CHANGES>
+###2026.12.03b
+- Run the verified Sync WebDAV uninstaller and remove the dedicated Unraid account and group.
 ###2026.12.03a
 - Run the Sync WebDAV account in its own private group and migrate existing installs.
 ###2026.12.03
@@ -58,7 +60,7 @@ SOFTWARE.
 
 <!-- Install the command for sign-in, configuration, and service control. -->
 <FILE Name="/usr/local/emhttp/plugins/sync-webdav-unraid/scripts/sync-webdav-unraid" Mode="0755">
-<SHA256>7450d375be4c940d13b9ef365e8a7f1a89eb390cfbc7bf35c684b8d7cad1cc92</SHA256>
+<SHA256>d8adebb941201223176a6318ab91b0c9c5b2a62b17b034018d21468743368281</SHA256>
 <INLINE>#!/bin/bash
 set -euo pipefail
 umask 077
@@ -71,6 +73,8 @@ legacy_vendor="$data/.sync-webdav/bin/sync-webdav"
 vendor_version=1.2.3
 config=/boot/config/plugins/sync-webdav-unraid
 log=/var/log/sync-webdav-unraid.log
+vendor_uninstaller="$config/vendor-install.sh"
+vendor_uninstaller_sha256=4ef1acee79f642e01f671458425ac434cb360a65e39cdae454f67cda47944be3
 
 fail() { echo "$*" &gt;&amp;2; exit 1; }
 
@@ -85,6 +89,7 @@ Usage: sync-webdav-unraid COMMAND
   enable | disable          Start/stop the service and set array autostart
   start | stop              Start or stop for this array session
   status | logs             Show service state or recent server output
+  uninstall                 Remove the local Sync installation and service account
   reset-password | logout   Manage the saved profile while stopped
   update                    Restore the pinned vendor binary while stopped
 USAGE
@@ -150,6 +155,8 @@ prepare() {
 
     if ! getent group "$service_group" &gt;/dev/null; then
         groupadd -r "$service_group"
+    elif [[ ! -f $config/uid ]]; then
+        fail "The group $service_group already exists without a saved service account UID."
     fi
     group_entry=$(getent group "$service_group")
     IFS=: read -r _ _ gid members &lt;&lt;&lt; "$group_entry"
@@ -194,6 +201,82 @@ prepare() {
 vendor_matches() {
     [[ -f $1 &amp;&amp; ! -L $1 ]] &amp;&amp;
         printf '%s  %s\n' "$2" "$1" | sha256sum --check --status
+}
+
+cache_vendor_uninstaller() (
+    if vendor_matches "$vendor_uninstaller" "$vendor_uninstaller_sha256"; then
+        return 0
+    fi
+
+    local staged
+    mkdir -p -- "$config"
+    staged=$(mktemp "$vendor_uninstaller.XXXXXX")
+    trap 'rm -f -- "$staged"' EXIT
+    curl -fLsS --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 60 \
+        https://www10.sync.com/download/webdav/install.sh -o "$staged" ||
+        fail "Could not download the Sync WebDAV uninstaller."
+    vendor_matches "$staged" "$vendor_uninstaller_sha256" ||
+        fail "SHA-256 verification failed for the Sync WebDAV uninstaller."
+    mv -fT -- "$staged" "$vendor_uninstaller"
+)
+
+uninstall_vendor() {
+    local mounts mount path
+    mounts=$(findmnt --list --noheadings --raw --output TARGET) ||
+        fail "Could not check for mounts in the Sync WebDAV directories."
+    while IFS= read -r mount; do
+        case $mount in
+            "$data"|"$data/"*|"${vendor%/*}"|"${vendor%/*}/"*|            /usr/local/emhttp/plugins/sync-webdav-unraid|/usr/local/emhttp/plugins/sync-webdav-unraid/*)
+                fail "Unmount $mount before removing Sync WebDAV."
+                ;;
+        esac
+    done &lt;&lt;&lt; "$mounts"
+
+    # A stopped array hides the saved profile. Leave removal available for retry.
+    if ! appdata_available; then
+        if [[ -e $config/uid ]] || getent passwd "$service_user" &gt;/dev/null ||
+            getent group "$service_group" &gt;/dev/null; then
+            fail "Start the array before removing Sync WebDAV so its local profile can be uninstalled."
+        fi
+        return 0
+    fi
+
+    for path in "$data" "$data/.sync-webdav" "$data/.config" "$data/.config/sync-webdav" \
+        "$data/.config/fish" "$data/.config/fish/conf.d" "$data/upload-tmp"; do
+        [[ ! -L $path ]] || fail "Refusing to uninstall through a symbolic link: $path"
+    done
+    for path in "$data"/.{bashrc,zshrc,profile}.sync-webdav-bak; do
+        [[ ! -e $path &amp;&amp; ! -L $path ]] || fail "Move $path before removing Sync WebDAV."
+    done
+
+    # Validate the saved identity and use only its private primary group.
+    prepare
+    stop_service
+    local uid
+    uid=$(id -u "$service_user")
+    if pgrep -u "$uid" &gt;/dev/null; then
+        fail "Stop the remaining processes owned by $service_user before removing Sync WebDAV."
+    fi
+
+    cache_vendor_uninstaller
+    # The OS account and plugin files are managed here. The vendor script purges
+    # the dedicated home's legacy installation, profiles, and WebDAV passwords.
+    (cd "$data" &amp;&amp; as_service env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME="$data" \
+        XDG_CONFIG_HOME="$data/.config" TMPDIR="$data/upload-tmp" \
+        /bin/sh -s -- --uninstall &lt; "$vendor_uninstaller") ||
+        fail "Sync's uninstaller failed. The service account was kept for retry."
+
+    userdel "$service_user"
+    if getent passwd "$service_user" &gt;/dev/null; then
+        fail "The service account $service_user still exists."
+    fi
+    if getent group "$service_group" &gt;/dev/null; then
+        groupdel "$service_group"
+    fi
+    if getent group "$service_group" &gt;/dev/null; then
+        fail "The service group $service_group still exists."
+    fi
+    rm -f -- "$config/enabled"
 }
 
 install_vendor() (
@@ -356,11 +439,13 @@ flock -w 5 9 || fail "Another Sync WebDAV operation is in progress."
 
 case $1 in
     install)
+        cache_vendor_uninstaller
         install_vendor
         if appdata_available; then
             if running; then start_service; else prepare; fi
         fi
         ;;
+    uninstall) uninstall_vendor ;;
     update)
         running &amp;&amp; fail "Stop Sync WebDAV before running update."
         install_vendor
@@ -664,15 +749,13 @@ fi
 echo "Start the array and run sync-webdav-unraid login to finish setup."
 </INLINE></FILE>
 
-<!-- Remove the plugin files while preserving the saved Sync profile. -->
+<!-- Uninstall Sync WebDAV, remove its account, and remove the plugin files. -->
 <FILE Run="/bin/bash" Method="remove">
 <INLINE>
 set -e
-if [[ -x /usr/local/emhttp/plugins/sync-webdav-unraid/scripts/sync-webdav-unraid ]]; then
-    /usr/local/emhttp/plugins/sync-webdav-unraid/scripts/sync-webdav-unraid disable
-fi
+/usr/local/emhttp/plugins/sync-webdav-unraid/scripts/sync-webdav-unraid uninstall
 rm -f -- /usr/local/sbin/sync-webdav-unraid
 rm -rf -- /usr/local/emhttp/plugins/sync-webdav-unraid /usr/local/libexec/sync-webdav-unraid
-rm -f -- /boot/config/plugins/sync-webdav-unraid/sync-webdav-*
+rm -f -- /boot/config/plugins/sync-webdav-unraid/sync-webdav-* /boot/config/plugins/sync-webdav-unraid/vendor-install.sh
 </INLINE></FILE>
 </PLUGIN>

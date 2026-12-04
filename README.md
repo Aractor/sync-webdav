@@ -53,6 +53,7 @@ Run `sync-webdav-unraid <command>` from the Unraid root terminal. Start the arra
 | `reset-password` | Replaces the WebDAV client password. Stop the service first, then restart it and update your clients with the new password. |
 | `logout` | Removes the saved Sync.com sign-in for the default profile. Stop the service first. Run `login` to reconnect. |
 | `update` | Checks or restores the plugin’s pinned executable while the service is stopped. Install a newer plugin release to change the pinned vendor version. |
+| `uninstall` | Used by Unraid’s removal hook. Runs Sync’s local uninstaller and removes the service account and group. |
 | `array-start` | Used by Unraid’s array startup hook. Starts WebDAV when autostart is enabled. |
 
 ### Configuration examples
@@ -83,7 +84,7 @@ Use `none` for local access, or enter a comma-separated list of trusted IP addre
 - The plugin turns vendor automatic updates off before starting WebDAV. The plugin release controls the executable version.
 - `sync-webdav-unraid disable` stops the service and turns off array autostart.
 - Stop the service before running `sync-webdav-unraid reset-password`, `sync-webdav-unraid logout`, or `sync-webdav-unraid update`. Start it again after rotating credentials or updating.
-- Remove the plugin from the Unraid Plugins page or run `plugin remove sync-webdav-unraid.plg`. Removal stops the service, removes the executable and its cache, and preserves the local Sync profile in `/mnt/user/appdata/sync-webdav-unraid` and its settings and service account UID in `/boot/config/plugins/sync-webdav-unraid` for reinstall.
+- Remove the plugin from the Unraid Plugins page or run `plugin remove sync-webdav-unraid.plg`. With the array started, removal stops the service and runs the SHA-256-pinned Sync uninstaller under the dedicated account. This deletes local Sync profiles, sign-in sessions, and WebDAV passwords. The plugin then removes the account, its private group, and the cached executables. Files on Sync.com remain available through Sync. Reinstalling requires signing in again.
 - Back up both directories together if moving the setup, and protect the backup as it contains saved session data.
 
 Run `python3 build.py` after editing the sources to regenerate the standalone manifest. Sync.com supplies its binary at installation time.

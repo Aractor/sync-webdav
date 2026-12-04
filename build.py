@@ -56,11 +56,13 @@ manifest = f"""<?xml version="1.0" encoding="UTF-8"?>
 {license_text}
 -->
 <PLUGIN name="sync-webdav-unraid" author="Aractor" icon="{ICON}"
-        version="2026.12.03a" min="7.0.0" launch="Settings/SyncWebDAV"
+        version="2026.12.03b" min="7.0.0" launch="Settings/SyncWebDAV"
         pluginURL="{RELEASE_URL}">
 
 <!-- Show release notes in Unraid's plugin manager. -->
 <CHANGES>
+###2026.12.03b
+- Run the verified Sync WebDAV uninstaller and remove the dedicated Unraid account and group.
 ###2026.12.03a
 - Run the Sync WebDAV account in its own private group and migrate existing installs.
 ###2026.12.03
@@ -135,16 +137,14 @@ echo "Start the array and run sync-webdav-unraid login to finish setup."
 """)
 
 # Add the removal script that stops WebDAV and removes the plugin files.
-manifest += "\n<!-- Remove the plugin files while preserving the saved Sync profile. -->\n"
+manifest += "\n<!-- Uninstall Sync WebDAV, remove its account, and remove the plugin files. -->\n"
 manifest += lifecycle_script(
     f"""
 set -e
-if [[ -x {COMMAND} ]]; then
-    {COMMAND} disable
-fi
+{COMMAND} uninstall
 rm -f -- {LINK}
 rm -rf -- {PLUGIN} /usr/local/libexec/sync-webdav-unraid
-rm -f -- /boot/config/plugins/sync-webdav-unraid/sync-webdav-*
+rm -f -- /boot/config/plugins/sync-webdav-unraid/sync-webdav-* /boot/config/plugins/sync-webdav-unraid/vendor-install.sh
 """,
     method="remove",
 )
