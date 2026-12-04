@@ -1,6 +1,6 @@
 # Sync.com WebDAV for Unraid
 
-This plugin installs Sync.com’s official Linux WebDAV server and runs it under a dedicated account. It targets Unraid 7 on x86-64 and uses the `appdata` user share for the Sync session and temporary upload files. Start the array and make sure the `appdata` share exists before setup. Keep that share private.
+This plugin installs Sync.com’s official Linux WebDAV server and runs it as `syncwebdav` with a private primary group and no supplementary groups. It targets Unraid 7 on x86-64 and uses the `appdata` user share for the Sync session and temporary upload files. Start the array and make sure the `appdata` share exists before setup. Keep that share private.
 
 ## Install and sign in
 
@@ -77,6 +77,8 @@ sync-webdav-unraid start
 Use `none` for local access, or enter a comma-separated list of trusted IP addresses or CIDR blocks. WebDAV uses plain HTTP, so keep the listener off the public internet.
 
 ## Maintenance
+
+- Upgrading from an older plugin moves the existing service account out of the shared `users` group while preserving its UID and saved Sync profile. If the service is running, the plugin restarts it to apply the new group.
 
 - The plugin turns vendor automatic updates off before starting WebDAV. The plugin release controls the executable version.
 - `sync-webdav-unraid disable` stops the service and turns off array autostart.

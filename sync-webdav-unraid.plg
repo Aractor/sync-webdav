@@ -29,11 +29,13 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 -->
 <PLUGIN name="sync-webdav-unraid" author="Aractor" icon="sync-webdav.png"
-        version="2026.12.03" min="7.0.0" launch="Settings/SyncWebDAV"
+        version="2026.12.03a" min="7.0.0" launch="Settings/SyncWebDAV"
         pluginURL="https://github.com/Aractor/sync-webdav/releases/latest/download/sync-webdav-unraid.plg">
 
 <!-- Show release notes in Unraid's plugin manager. -->
 <CHANGES>
+###2026.12.03a
+- Run the Sync WebDAV account in its own private group and migrate existing installs.
 ###2026.12.03
 - Install the SHA-256-pinned Sync WebDAV 1.2.3 binary for the detected CPU.
 ###2026.11.29g
@@ -56,12 +58,13 @@ SOFTWARE.
 
 <!-- Install the command for sign-in, configuration, and service control. -->
 <FILE Name="/usr/local/emhttp/plugins/sync-webdav-unraid/scripts/sync-webdav-unraid" Mode="0755">
-<SHA256>d23c306508304a476b2067df31d565b887a60937ae8d53d03557d863060a6994</SHA256>
+<SHA256>7450d375be4c940d13b9ef365e8a7f1a89eb390cfbc7bf35c684b8d7cad1cc92</SHA256>
 <INLINE>#!/bin/bash
 set -euo pipefail
 umask 077
 
 service_user=syncwebdav
+service_group=syncwebdav
 data=/mnt/user/appdata/sync-webdav-unraid
 vendor=/usr/local/libexec/sync-webdav-unraid/sync-webdav
 legacy_vendor="$data/.sync-webdav/bin/sync-webdav"
@@ -117,33 +120,74 @@ as_service() {
     runuser -u "$service_user" -- "$@" 9&gt;&amp;-
 }
 
+appdata_available() {
+    mountpoint -q /mnt/user &amp;&amp; [[ -d /mnt/user/appdata ]]
+}
+
 prepare() {
-    mountpoint -q /mnt/user &amp;&amp; [[ -d /mnt/user/appdata ]] ||
-        fail "Start the array and make the appdata user share available first."
+    appdata_available || fail "Start the array and make the appdata user share available first."
     [[ ! -L $data ]] || fail "The data directory must not be a symbolic link."
-    local uid uid_args=()
+
+    local uid expected_uid uid_temp group_entry gid members existing=0
+    local user_args=(-M -g "$service_group" -d "$data" -s /bin/false)
     if [[ -f $config/uid ]]; then
         uid=$(cat -- "$config/uid")
         [[ $uid =~ ^[1-9][0-9]{0,8}$ ]] || fail "Invalid saved service account UID."
-        uid_args=(-u "$uid")
+        user_args+=(-u "$uid")
     elif [[ -e $data ]]; then
         fail "Data directory exists without a saved service account UID: $data"
     fi
-    if ! getent passwd "$service_user" &gt;/dev/null; then
-        useradd -M -g users -d "$data" -s /bin/false "${uid_args[@]}" "$service_user"
+    if getent passwd "$service_user" &gt;/dev/null; then
+        existing=1
+        account_ok || fail "The service account $service_user already exists with a different configuration."
+        expected_uid=$(id -u "$service_user")
+        [[ $expected_uid == "${uid:-}" ]] || fail "The service account UID does not match the saved UID."
     fi
-    account_ok || fail "The service account $service_user already exists with a different configuration."
-    if [[ -f $config/uid ]]; then
-        [[ $(id -u "$service_user") == "$uid" ]] || fail "The service account UID has changed."
-    else
+    if [[ -e $data ]]; then
+        [[ -d $data &amp;&amp; $(stat -c '%u:%a' -- "$data") == "$uid:700" ]] ||
+            fail "The data directory must belong to $service_user and have mode 0700."
+    fi
+
+    if ! getent group "$service_group" &gt;/dev/null; then
+        groupadd -r "$service_group"
+    fi
+    group_entry=$(getent group "$service_group")
+    IFS=: read -r _ _ gid members &lt;&lt;&lt; "$group_entry"
+    [[ $gid =~ ^[1-9][0-9]*$ &amp;&amp; ( -z $members || $members == "$service_user" ) ]] &amp;&amp;
+        getent group | awk -F: -v gid="$gid" -v group="$service_group" '
+            $3 == gid &amp;&amp; $1 != group { shared = 1 }
+            END { exit shared }
+        ' &amp;&amp;
+        getent passwd | awk -F: -v gid="$gid" -v user="$service_user" '
+            $4 == gid &amp;&amp; $1 != user { shared = 1 }
+            END { exit shared }
+        ' || fail "The group $service_group is shared with another account or group."
+
+    if (( ! existing )); then
         mkdir -p -- "$config"
-        id -u "$service_user" &gt; "$config/uid"
+        useradd "${user_args[@]}" "$service_user"
+        if [[ ! -f $config/uid ]]; then
+            uid=$(id -u "$service_user")
+            if ! uid_temp=$(mktemp "$config/uid.XXXXXX") ||
+                ! printf '%s\n' "$uid" &gt; "$uid_temp" ||
+                ! mv -fT -- "$uid_temp" "$config/uid"; then
+                [[ -z $uid_temp ]] || rm -f -- "$uid_temp"
+                userdel "$service_user"
+                fail "Could not save the service account UID."
+            fi
+        fi
+    elif [[ $(id -G "$service_user") != "$gid" ]]; then
+        # A running process keeps its old groups until it is restarted.
+        stop_service
+        usermod -g "$service_group" -G '' "$service_user"
     fi
+    [[ $(id -u "$service_user") == "$uid" &amp;&amp; $(id -G "$service_user") == "$gid" ]] ||
+        fail "The service account must use only the private $service_group group."
     if [[ ! -d $data ]]; then
-        install -d -m 0700 -o "$service_user" -g users -- "$data"
+        install -d -m 0700 -o "$service_user" -g "$service_group" -- "$data"
+    elif [[ $(stat -c '%g' -- "$data") != "$gid" ]]; then
+        chgrp -h -- "$service_group" "$data"
     fi
-    [[ $(stat -c '%u:%a' -- "$data") == "$(id -u "$service_user"):700" ]] ||
-        fail "The data directory must belong to $service_user and have mode 0700."
     (cd "$data" &amp;&amp; as_service mkdir -p -- upload-tmp)
 }
 
@@ -311,7 +355,12 @@ exec 9&gt;/var/run/sync-webdav-unraid.lock
 flock -w 5 9 || fail "Another Sync WebDAV operation is in progress."
 
 case $1 in
-    install) install_vendor ;;
+    install)
+        install_vendor
+        if appdata_available; then
+            if running; then start_service; else prepare; fi
+        fi
+        ;;
     update)
         running &amp;&amp; fail "Stop Sync WebDAV before running update."
         install_vendor
