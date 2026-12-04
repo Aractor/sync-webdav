@@ -1,0 +1,85 @@
+name: Publish Unraid plugin release
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - sync-webdav-unraid.plg
+      - build.py
+      - .github/workflows/publish-release.yml
+
+permissions:
+  contents: write
+
+concurrency:
+  group: unraid-plugin-release
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Validate the version and committed manifest
+        id: manifest
+        shell: bash
+        run: |
+          python3 build.py
+          git diff --exit-code -- sync-webdav-unraid.plg
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import re
+          import xml.etree.ElementTree as ET
+
+          version = ET.parse("sync-webdav-unraid.plg").getroot().attrib["version"]
+          if not re.fullmatch(r"[0-9]{4}\.[0-9]{2}\.[0-9]{2}[a-z]*", version):
+              raise SystemExit(f"Invalid plugin version: {version}")
+          print(f"tag=v{version}")
+          PY
+
+      - name: Publish and verify the standalone plugin
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.manifest.outputs.tag }}
+        run: |
+          manifest=sync-webdav-unraid.plg
+          downloaded=$(mktemp)
+          trap 'rm -f -- "$downloaded"' EXIT
+
+          if gh release view "$TAG" --json tagName >/dev/null 2>&1; then
+            gh release download "$TAG" --pattern "$manifest" --output "$downloaded" --clobber
+            if ! cmp -s -- "$manifest" "$downloaded"; then
+              echo "::error::The plugin changed without a version bump ($TAG)."
+              exit 1
+            fi
+            echo "$TAG already contains the same manifest."
+            exit 0
+          fi
+
+          existing_tag=$(git ls-remote --refs origin "refs/tags/$TAG")
+          if [[ -n $existing_tag ]]; then
+            git fetch --no-tags origin "refs/tags/$TAG"
+            if [[ $(git rev-parse 'FETCH_HEAD^{commit}') != "$GITHUB_SHA" ]]; then
+              echo "::error::Existing tag $TAG points to a different commit."
+              exit 1
+            fi
+          fi
+
+          latest=$(gh release list --exclude-drafts --exclude-pre-releases --limit 100 \
+            --json isLatest,tagName --jq '.[] | select(.isLatest) | .tagName')
+          if [[ $latest =~ ^v[0-9]{4}\.[0-9]{2}\.[0-9]{2}[a-z]*$ &&
+                $(printf '%s\n' "$latest" "$TAG" | sort -V | tail -n1) != "$TAG" ]]; then
+            echo "::error::Release $TAG is older than $latest."
+            exit 1
+          fi
+
+          gh release create "$TAG" "$manifest" --target "$GITHUB_SHA" \
+            --title "${TAG#v}" --generate-notes --latest
+          curl --fail --silent --show-error --location --retry 5 --retry-all-errors \
+            --output "$downloaded" \
+            "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/latest/download/$manifest"
+          cmp -- "$manifest" "$downloaded"
