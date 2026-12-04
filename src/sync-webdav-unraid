@@ -123,7 +123,7 @@ install_vendor() (
     else
         download=1
         echo "Downloading Sync WebDAV $vendor_version for $arch."
-        curl -fLsS --proto '=https' --proto-redir '=https' --max-time 300 \
+        curl -fLsS --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 600 \
             "https://www10.sync.com/download/webdav/linux/$asset" -o "$staged" ||
             fail "Could not download Sync WebDAV $vendor_version for $arch."
     fi

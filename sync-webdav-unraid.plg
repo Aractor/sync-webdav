@@ -56,7 +56,7 @@ SOFTWARE.
 
 <!-- Install the command for sign-in, configuration, and service control. -->
 <FILE Name="/usr/local/emhttp/plugins/sync-webdav-unraid/scripts/sync-webdav-unraid" Mode="0755">
-<SHA256>1803e87278cae9c42ae4e33b3054798c9f2bf1dcdd0ce26c139b1e93c82003e2</SHA256>
+<SHA256>d23c306508304a476b2067df31d565b887a60937ae8d53d03557d863060a6994</SHA256>
 <INLINE>#!/bin/bash
 set -euo pipefail
 umask 077
@@ -182,7 +182,7 @@ install_vendor() (
     else
         download=1
         echo "Downloading Sync WebDAV $vendor_version for $arch."
-        curl -fLsS --proto '=https' --proto-redir '=https' --max-time 300 \
+        curl -fLsS --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 600 \
             "https://www10.sync.com/download/webdav/linux/$asset" -o "$staged" ||
             fail "Could not download Sync WebDAV $vendor_version for $arch."
     fi
