@@ -29,11 +29,13 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 -->
 <PLUGIN name="sync-webdav-unraid" author="Aractor" icon="sync-webdav.png"
-        version="2026.12.03b" min="7.0.0" launch="Settings/SyncWebDAV"
+        version="2026.12.03c" min="7.0.0" launch="Settings/SyncWebDAV"
         pluginURL="https://github.com/Aractor/sync-webdav/releases/latest/download/sync-webdav-unraid.plg">
 
 <!-- Show release notes in Unraid's plugin manager. -->
 <CHANGES>
+###2026.12.03c
+- Fix the mount check during plugin removal.
 ###2026.12.03b
 - Run the verified Sync WebDAV uninstaller and remove the dedicated Unraid account and group.
 ###2026.12.03a
@@ -60,7 +62,7 @@ SOFTWARE.
 
 <!-- Install the command for sign-in, configuration, and service control. -->
 <FILE Name="/usr/local/emhttp/plugins/sync-webdav-unraid/scripts/sync-webdav-unraid" Mode="0755">
-<SHA256>d8adebb941201223176a6318ab91b0c9c5b2a62b17b034018d21468743368281</SHA256>
+<SHA256>b79c0fd06d530385d903e0f78581f34792fd553797208f4623a21a8133ff6edc</SHA256>
 <INLINE>#!/bin/bash
 set -euo pipefail
 umask 077
@@ -222,7 +224,7 @@ cache_vendor_uninstaller() (
 
 uninstall_vendor() {
     local mounts mount path
-    mounts=$(findmnt --list --noheadings --raw --output TARGET) ||
+    mounts=$(findmnt --raw --noheadings --output TARGET) ||
         fail "Could not check for mounts in the Sync WebDAV directories."
     while IFS= read -r mount; do
         case $mount in

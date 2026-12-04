@@ -159,7 +159,7 @@ cache_vendor_uninstaller() (
 
 uninstall_vendor() {
     local mounts mount path
-    mounts=$(findmnt --list --noheadings --raw --output TARGET) ||
+    mounts=$(findmnt --raw --noheadings --output TARGET) ||
         fail "Could not check for mounts in the Sync WebDAV directories."
     while IFS= read -r mount; do
         case $mount in

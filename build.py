@@ -56,11 +56,13 @@ manifest = f"""<?xml version="1.0" encoding="UTF-8"?>
 {license_text}
 -->
 <PLUGIN name="sync-webdav-unraid" author="Aractor" icon="{ICON}"
-        version="2026.12.03b" min="7.0.0" launch="Settings/SyncWebDAV"
+        version="2026.12.03c" min="7.0.0" launch="Settings/SyncWebDAV"
         pluginURL="{RELEASE_URL}">
 
 <!-- Show release notes in Unraid's plugin manager. -->
 <CHANGES>
+###2026.12.03c
+- Fix the mount check during plugin removal.
 ###2026.12.03b
 - Run the verified Sync WebDAV uninstaller and remove the dedicated Unraid account and group.
 ###2026.12.03a
