@@ -1,14 +1,6 @@
-# Check Sync.com’s public WebDAV release manifest daily or on manual request.
-# For each version newer than LAST_TESTED_VERSION, open one tracking issue and
-# assign it to Aractor. Existing issues, including closed issues, prevent duplicates.
-# Update LAST_TESTED_VERSION after testing a newer upstream version on Unraid.
-# The workflow only reports releases. It does not install or publish updates.
-
+# Watch Sync.com's Linux WebDAV release manifest. Stage a pinned update on a
+# dedicated branch, then open a review issue. Never publish from this workflow.
 name: Check Sync.com WebDAV version
-
-# Update this after validating a new upstream version on Unraid.
-env:
-  LAST_TESTED_VERSION: '1.2.2'
 
 on:
   schedule:
@@ -16,6 +8,7 @@ on:
   workflow_dispatch:
 
 permissions:
+  contents: write
   issues: write
 
 concurrency:
@@ -24,39 +17,218 @@ concurrency:
 
 jobs:
   check:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 5
-    env:
-      GH_TOKEN: ${{ github.token }}
-      MANIFEST_URL: https://www10.sync.com/download/webdav/latest.json
+    timeout-minutes: 12
     steps:
-      - name: Check the upstream manifest and report new versions
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Pin new upstream version and open a review issue
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          latest=$(curl --fail --silent --show-error --location \
-            --proto '=https' --proto-redir '=https' --max-time 30 "$MANIFEST_URL" |
-            jq -er '.version | strings | select(test("^[0-9]+\\.[0-9]+\\.[0-9]+$"))')
-          highest=$(printf '%s\n' "$LAST_TESTED_VERSION" "$latest" | sort -V | tail -n 1)
-          if [[ "$latest" == "$LAST_TESTED_VERSION" || "$latest" != "$highest" ]]; then
-            echo "Upstream version $latest does not exceed the tested version $LAST_TESTED_VERSION."
-            exit 0
-          fi
+          python3 - <<'PY'
+          import datetime
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import subprocess
+          import sys
+          import urllib.parse
+          import urllib.request
+          import xml.etree.ElementTree as ET
 
-          title="Sync.com WebDAV $latest is available"
-          matching=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues?state=all&per_page=100" \
-            --jq '.[] | select(has("pull_request") | not) | .title' |
-            awk -v title="$title" '$0 == title { print }')
-          if [[ -n "$matching" ]]; then
-            echo "Version $latest already has a tracking issue."
-            exit 0
-          fi
+          UPSTREAM = "https://www10.sync.com/download/webdav/"
+          BRANCH = "syncwebdav-update"
+          REF = "refs/heads/" + BRANCH
+          BOT = "41898282+github-actions[bot]@users.noreply.github.com"
+          MARKER = "Sync-WebDAV-Automation: check-sync-webdav.yml"
+          SOURCE = "src/sync-webdav-unraid"
+          MANIFEST = "sync-webdav-unraid.plg"
+          FILES = (SOURCE, MANIFEST, "README.md", "build.py")
+          VERSION = r"(?:0|[1-9][0-9]{0,5})(?:\.(?:0|[1-9][0-9]{0,5})){2}"
 
-          gh issue create --repo "$GITHUB_REPOSITORY" --assignee Aractor \
-            --title "$title" --body "$(cat <<EOF
-          Sync.com’s [Linux WebDAV release manifest]($MANIFEST_URL) now reports **$latest**. The last tested upstream version is **$LAST_TESTED_VERSION**.
+          def output(*args):
+              return subprocess.check_output(args, text=True).strip()
 
-          Test this version on Unraid and decide whether the plugin needs a change.
+          def run(*args):
+              subprocess.run(args, check=True)
 
-          [Sync.com WebDAV release notes](https://help.sync.com/hc/en-us/articles/56948055184147-Release-Notes-WebDAV-Linux)
-          EOF
-          )"
+          def version_key(value):
+              if not isinstance(value, str) or not re.fullmatch(VERSION, value):
+                  raise ValueError(f"Invalid stable WebDAV version: {value!r}")
+              return tuple(map(int, value.split(".")))
+
+          def current_pin(script):
+              pins = re.findall(r"^vendor_version=(\S+)$", script, re.M)
+              if len(pins) != 1:
+                  raise ValueError("Expected one vendor_version pin")
+              version_key(pins[0])
+              return pins[0]
+
+          class VendorRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  parsed = urllib.parse.urlsplit(newurl)
+                  if parsed.scheme != "https" or parsed.netloc != "www10.sync.com":
+                      raise ValueError("Unexpected upstream redirect")
+                  return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+          def vendor_open(relative_path):
+              return urllib.request.build_opener(VendorRedirect()).open(
+                  UPSTREAM + relative_path, timeout=30
+              )
+
+          def vendor_digest(version, arch, machine):
+              with vendor_open(f"linux/sync-webdav-{version}-{arch}") as response:
+                  header = response.read(64)
+                  if (len(header) != 64 or header[:7] != b"\x7fELF\x02\x01\x01"
+                          or int.from_bytes(header[18:20], "little") != machine):
+                      raise ValueError(f"Unexpected Linux executable for {arch}")
+                  digest = hashlib.sha256(header)
+                  size = len(header)
+                  for block in iter(lambda: response.read(1024 * 1024), b""):
+                      size += len(block)
+                      if size > 128 * 1024 * 1024:
+                          raise ValueError(f"Upstream {arch} download exceeds size limit")
+                      digest.update(block)
+                  declared = response.headers.get("Content-Length") if hasattr(response, "headers") else None
+                  if declared is not None and size != int(declared):
+                      raise ValueError(f"Incomplete upstream download for {arch}")
+                  if size < 4096:
+                      raise ValueError(f"Upstream {arch} download is unexpectedly small")
+                  return digest.hexdigest()
+
+          def replace_one(text, pattern, replacement):
+              result, count = re.subn(pattern, replacement, text, flags=re.M)
+              if count != 1:
+                  raise ValueError(f"Expected one match, found {count}: {pattern}")
+              return result
+
+          def prepare_update(base, old, latest):
+              source = Path(SOURCE)
+              script = replace_one(source.read_text(), r"^vendor_version=" + re.escape(old) + "$",
+                                   "vendor_version=" + latest)
+              digests = []
+              for arch, machine in (("x64", 62), ("arm64", 183)):
+                  digest = vendor_digest(latest, arch, machine)
+                  digests.append(digest)
+                  pattern = rf"^([ \t]*arch={arch}\n[ \t]*digest=)[0-9a-f]{{64}}$"
+                  script = replace_one(script, pattern, lambda m: m[1] + digest)
+              source.write_text(script)
+
+              readme = Path("README.md")
+              readme.write_text(replace_one(readme.read_text(),
+                  r"(matching Sync WebDAV )" + re.escape(old) + r"( Linux executable)",
+                  lambda m: m[1] + latest + m[2]))
+
+              builder = Path("build.py")
+              build = builder.read_text()
+              old_plugin = ET.parse(MANIFEST).getroot().attrib["version"]
+              match = re.fullmatch(r"(\d{4}\.\d{2}\.\d{2})([a-z]*)", old_plugin)
+              if not match:
+                  raise ValueError("Unrecognized plugin version format")
+              today = datetime.datetime.now(datetime.timezone.utc).strftime("%Y.%m.%d")
+              plugin = today if today > match[1] else old_plugin + "a"
+              build = replace_one(build, r'(\bversion=")' + re.escape(old_plugin) + r'(")',
+                                  lambda m: m[1] + plugin + m[2])
+              build = replace_one(build, r"^<CHANGES>$",
+                  f"<CHANGES>\n###{plugin}\n- Pin Sync WebDAV {latest} for x86-64 and ARM64.")
+              builder.write_text(build)
+              run("bash", "-n", SOURCE)
+              run(sys.executable, "build.py")
+              root = ET.parse(MANIFEST).getroot()
+              embedded = Path(MANIFEST).read_text()
+              if (root.attrib["version"] != plugin or f"vendor_version={latest}" not in embedded
+                      or not all(digest in embedded for digest in digests)):
+                  raise ValueError("Generated manifest does not contain the new pins")
+              run("git", "diff", "--check")
+              if set(output("git", "diff", "--name-only", base).splitlines()) != set(FILES):
+                  raise ValueError("Unexpected files changed")
+              run("git", "add", "--", *FILES)
+              run("git", "-c", "user.name=github-actions[bot]", "-c", f"user.email={BOT}",
+                  "commit", "-m", f"Pin Sync WebDAV {latest}", "-m", MARKER)
+              return output("git", "rev-parse", "HEAD")
+
+          def ancestor(a, b):
+              result = subprocess.run(("git", "merge-base", "--is-ancestor", a, b))
+              if result.returncode not in (0, 1):
+                  result.check_returncode()
+              return result.returncode == 0
+
+          def pending_pin(base, tip):
+              fields = output("git", "show", "-s", "--format=%P%n%ae%n%ce%n%B", tip).splitlines()
+              parents = fields[0].split()
+              if (len(parents) != 1 or fields[1:3] != [BOT, BOT]
+                      or not ancestor(parents[0], base) or MARKER not in fields[3:]
+                      or set(output("git", "diff", "--name-only", parents[0], tip).splitlines()) != set(FILES)):
+                  raise ValueError(f"{BRANCH} contains changes not made by this watcher; refusing to overwrite it")
+              pin = current_pin(output("git", "show", f"{tip}:{SOURCE}"))
+              if fields[3] != f"Pin Sync WebDAV {pin}":
+                  raise ValueError(f"{BRANCH} tip does not match the workflow's commit format")
+              return pin
+
+          def ensure_issue(latest, commit):
+              repo = os.environ["GITHUB_REPOSITORY"]
+              server = os.environ["GITHUB_SERVER_URL"]
+              title = f"Sync.com WebDAV {latest} is available"
+              marker = f"<!-- sync-webdav-update-commit:{commit} -->"
+              pages = json.loads(output("gh", "api", "--paginate", "--slurp",
+                                        f"repos/{repo}/issues?state=all&per_page=100"))
+              if any(item.get("title") == title and marker in (item.get("body") or "")
+                     and "pull_request" not in item
+                     for page in pages for item in page):
+                  print("Tracking issue already exists for this commit.")
+                  return
+              url = f"{server}/{repo}/commit/{commit}"
+              body = (
+                  f"Sync.com's Linux WebDAV release manifest reports **{latest}**.\n\n"
+                  f"Pinned update on \x60{BRANCH}\x60: [{commit[:12]}]({url}).\n\n"
+                  "The workflow hashed the versioned x64 and ARM64 downloads, checked their "
+                  "architectures, and rebuilt the plugin manifest. It did not run the binaries, "
+                  "test an upgrade on Unraid, merge, or publish a plugin release.\n\n"
+                  "Review and test the branch before merging it.\n\n" + marker
+              )
+              run("gh", "issue", "create", "--repo", repo, "--assignee", "Aractor",
+                  "--title", title, "--body", body)
+
+          def check():
+              base = output("git", "rev-parse", "HEAD")
+              old = current_pin(Path(SOURCE).read_text())
+              with vendor_open("latest.json") as response:
+                  latest = json.loads(response.read(65537))["version"]
+              if version_key(latest) <= version_key(old):
+                  print(f"No update: main pins {old}; upstream is {latest}.")
+                  return
+
+              remote = output("git", "ls-remote", "--refs", "origin", REF)
+              tip = remote.split()[0] if remote else ""
+              if tip:
+                  run("git", "fetch", "--no-tags", "origin", REF)
+                  if output("git", "rev-parse", "FETCH_HEAD") != tip:
+                      raise ValueError(f"{BRANCH} changed during fetch; try again")
+                  if not ancestor(tip, base):
+                      pending = pending_pin(base, tip)
+                      if pending == latest:
+                          ensure_issue(latest, tip)
+                          return
+                      if version_key(pending) > version_key(latest):
+                          print(f"Keeping the newer staged version {pending}.")
+                          return
+
+              commit = prepare_update(base, old, latest)
+              # Refresh only the dedicated branch, and only if it still has the
+              # exact tip we inspected (or is still absent).
+              run("git", "push", f"--force-with-lease={REF}:{tip}", "origin", f"{commit}:{REF}")
+              if output("git", "ls-remote", "--refs", "origin", REF).split()[0] != commit:
+                  raise ValueError("Update branch does not point to the new commit")
+              ensure_issue(latest, commit)
+
+          if __name__ == "__main__":
+              check()
+          PY
