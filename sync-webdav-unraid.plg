@@ -29,11 +29,13 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 -->
 <PLUGIN name="sync-webdav-unraid" author="Aractor" icon="sync-webdav.png"
-        version="2026.12.03c" min="7.0.0" launch="Settings/SyncWebDAV"
+        version="2026.12.03d" min="7.0.0" launch="Settings/SyncWebDAV"
         pluginURL="https://github.com/Aractor/sync-webdav/releases/latest/download/sync-webdav-unraid.plg">
 
 <!-- Show release notes in Unraid's plugin manager. -->
 <CHANGES>
+###2026.12.03d
+- Reuse the dedicated account and group, allocate missing IDs, and detect saved profile ownership conflicts.
 ###2026.12.03c
 - Fix the mount check during plugin removal.
 ###2026.12.03b
@@ -62,7 +64,7 @@ SOFTWARE.
 
 <!-- Install the command for sign-in, configuration, and service control. -->
 <FILE Name="/usr/local/emhttp/plugins/sync-webdav-unraid/scripts/sync-webdav-unraid" Mode="0755">
-<SHA256>b79c0fd06d530385d903e0f78581f34792fd553797208f4623a21a8133ff6edc</SHA256>
+<SHA256>c23114052a2856f3c78aae1d962b9534f72ba72f7548693aa8e8fbcce356d7a3</SHA256>
 <INLINE>#!/bin/bash
 set -euo pipefail
 umask 077
@@ -135,30 +137,32 @@ prepare() {
     appdata_available || fail "Start the array and make the appdata user share available first."
     [[ ! -L $data ]] || fail "The data directory must not be a symbolic link."
 
-    local uid expected_uid uid_temp group_entry gid members existing=0
-    local user_args=(-M -g "$service_group" -d "$data" -s /bin/false)
+    local uid= saved_uid= uid_temp= group_entry gid members existing=0
     if [[ -f $config/uid ]]; then
-        uid=$(cat -- "$config/uid")
-        [[ $uid =~ ^[1-9][0-9]{0,8}$ ]] || fail "Invalid saved service account UID."
-        user_args+=(-u "$uid")
-    elif [[ -e $data ]]; then
-        fail "Data directory exists without a saved service account UID: $data"
+        saved_uid=$(cat -- "$config/uid")
+        [[ $saved_uid =~ ^[1-9][0-9]{0,8}$ ]] || fail "Invalid saved service account UID."
     fi
     if getent passwd "$service_user" &gt;/dev/null; then
         existing=1
         account_ok || fail "The service account $service_user already exists with a different configuration."
-        expected_uid=$(id -u "$service_user")
-        [[ $expected_uid == "${uid:-}" ]] || fail "The service account UID does not match the saved UID."
+        uid=$(id -u "$service_user")
+        [[ $uid =~ ^[1-9][0-9]*$ ]] || fail "The service account must have a non-root UID."
     fi
     if [[ -e $data ]]; then
+        if (( ! existing )); then
+            [[ -n $saved_uid ]] || fail "Data directory exists without a saved service account UID: $data"
+            if getent passwd "$saved_uid" &gt;/dev/null; then
+                fail "Saved Sync WebDAV UID $saved_uid is in use by another account. Preserve $data and resolve the UID conflict before reinstalling."
+            fi
+            # Recreate the saved identity when restoring an existing profile.
+            uid=$saved_uid
+        fi
         [[ -d $data &amp;&amp; $(stat -c '%u:%a' -- "$data") == "$uid:700" ]] ||
             fail "The data directory must belong to $service_user and have mode 0700."
     fi
 
     if ! getent group "$service_group" &gt;/dev/null; then
         groupadd -r "$service_group"
-    elif [[ ! -f $config/uid ]]; then
-        fail "The group $service_group already exists without a saved service account UID."
     fi
     group_entry=$(getent group "$service_group")
     IFS=: read -r _ _ gid members &lt;&lt;&lt; "$group_entry"
@@ -173,18 +177,12 @@ prepare() {
         ' || fail "The group $service_group is shared with another account or group."
 
     if (( ! existing )); then
-        mkdir -p -- "$config"
-        useradd "${user_args[@]}" "$service_user"
-        if [[ ! -f $config/uid ]]; then
-            uid=$(id -u "$service_user")
-            if ! uid_temp=$(mktemp "$config/uid.XXXXXX") ||
-                ! printf '%s\n' "$uid" &gt; "$uid_temp" ||
-                ! mv -fT -- "$uid_temp" "$config/uid"; then
-                [[ -z $uid_temp ]] || rm -f -- "$uid_temp"
-                userdel "$service_user"
-                fail "Could not save the service account UID."
-            fi
+        local uid_args=(-r)
+        if [[ -n $uid ]]; then
+            uid_args=(-u "$uid")
         fi
+        useradd "${uid_args[@]}" -M -g "$service_group" -d "$data" -s /bin/false "$service_user"
+        uid=$(id -u "$service_user")
     elif [[ $(id -G "$service_user") != "$gid" ]]; then
         # A running process keeps its old groups until it is restarted.
         stop_service
@@ -192,6 +190,15 @@ prepare() {
     fi
     [[ $(id -u "$service_user") == "$uid" &amp;&amp; $(id -G "$service_user") == "$gid" ]] ||
         fail "The service account must use only the private $service_group group."
+    if [[ $uid != "$saved_uid" ]]; then
+        mkdir -p -- "$config"
+        if ! uid_temp=$(mktemp "$config/uid.XXXXXX") ||
+            ! printf '%s\n' "$uid" &gt; "$uid_temp" ||
+            ! mv -fT -- "$uid_temp" "$config/uid"; then
+            [[ -z $uid_temp ]] || rm -f -- "$uid_temp"
+            fail "Could not save the service account UID."
+        fi
+    fi
     if [[ ! -d $data ]]; then
         install -d -m 0700 -o "$service_user" -g "$service_group" -- "$data"
     elif [[ $(stat -c '%g' -- "$data") != "$gid" ]]; then
