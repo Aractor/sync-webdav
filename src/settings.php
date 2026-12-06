@@ -40,6 +40,11 @@ switch ($_POST['action'] ?? '') {
             }
             $operation .= ' ' . escapeshellarg($value);
         }
+        $limit = $_POST['uploadLimit'] ?? null;
+        if (!is_string($limit) || !preg_match('/\A[1-9][0-9]{0,4}\z/', $limit) || (int)$limit > 65536) {
+            respond(400, ['error' => 'Enter a maximum file size of 1 to 65536 MiB.']);
+        }
+        $operation .= ' ' . escapeshellarg($limit);
         break;
     default:
         respond(400, ['error' => 'Unknown WebDAV action.']);
@@ -53,10 +58,10 @@ if ($operation !== 'show-settings') {
 }
 
 exec($command . 'show-settings 2>&1', $state, $exitCode);
-if ($exitCode !== 0 || count($state) !== 6) {
+if ($exitCode !== 0 || count($state) !== 7) {
     respond(503, ['error' => 'Could not read the current WebDAV service status.']);
 }
-[$updates, $preArray, $autostart, $status, $version, $storage] = $state;
+[$updates, $preArray, $autostart, $status, $version, $storage, $uploadLimit] = $state;
 respond(200, [
     'updates' => $updates === '1',
     'preArray' => $preArray === '1',
@@ -64,4 +69,6 @@ respond(200, [
     'status' => $status,
     'version' => $version,
     'storage' => $storage,
+    'uploadLimit' => $uploadLimit,
+    'message' => isset($output) && ($_POST['action'] ?? '') === 'save' ? implode("\n", $output) : '',
 ]);

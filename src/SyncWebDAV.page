@@ -42,7 +42,13 @@ $syncWebDavVars = @parse_ini_file('/var/local/emhttp/var.ini', false, INI_SCANNE
     </p>
     <p>
       <label><input type="checkbox" name="preArray" disabled> Make available before array is started</label><br>
-      Store persistent data on the OS drive and stage uploads in RAM.
+      Store persistent data on the OS drive and stage uploads in RAM. Switching storage removes the previous profile copy after migration.
+    </p>
+    <p id="sync-webdav-limit-row" hidden>
+      <label for="sync-webdav-limit">Maximum file size (MiB)</label>
+      <input id="sync-webdav-limit" type="text" name="uploadLimit" inputmode="numeric"
+             pattern="[1-9][0-9]{0,4}" maxlength="5" required disabled><br>
+      Uploads share this RAM staging limit. Concurrent uploads can reduce the space available per file.
     </p>
     <p>
       <label><input type="checkbox" name="autostart" disabled> Enable WebDAV Autostart</label><br>
@@ -59,6 +65,8 @@ $syncWebDavVars = @parse_ini_file('/var/local/emhttp/var.ini', false, INI_SCANNE
   const form = document.getElementById('sync-webdav-form');
   const service = document.getElementById('sync-webdav-service');
   const message = document.getElementById('sync-webdav-message');
+  const limitRow = document.getElementById('sync-webdav-limit-row');
+  const limit = form.elements.uploadLimit;
   const keys = ['updates', 'preArray', 'autostart'];
   const storageLabels = {
     Array: 'Array-backed appdata',
@@ -69,11 +77,14 @@ $syncWebDavVars = @parse_ini_file('/var/local/emhttp/var.ini', false, INI_SCANNE
   let busy = false;
 
   function hasEdits() {
-    return saved && keys.some(key => form.elements[key].checked !== saved[key]);
+    return saved && (keys.some(key => form.elements[key].checked !== saved[key]) ||
+      (form.elements.preArray.checked && limit.value !== saved.uploadLimit));
   }
 
   function updateControls() {
     keys.forEach(key => { form.elements[key].disabled = busy || !saved; });
+    limitRow.hidden = !saved || !form.elements.preArray.checked;
+    limit.disabled = busy || limitRow.hidden;
     form.querySelectorAll('button').forEach(button => { button.disabled = busy || !hasEdits(); });
     service.hidden = !saved;
     service.disabled = busy || !saved;
@@ -85,7 +96,10 @@ $syncWebDavVars = @parse_ini_file('/var/local/emhttp/var.ini', false, INI_SCANNE
     document.getElementById('sync-webdav-status').textContent = state.status;
     document.getElementById('sync-webdav-version').textContent = state.version;
     document.getElementById('sync-webdav-storage').textContent = storageLabels[state.storage] || 'Unknown';
-    if (restoreChecks) keys.forEach(key => { form.elements[key].checked = state[key]; });
+    if (restoreChecks) {
+      keys.forEach(key => { form.elements[key].checked = state[key]; });
+      limit.value = state.uploadLimit;
+    }
   }
 
   async function request(action, values = {}) {
@@ -101,8 +115,9 @@ $syncWebDavVars = @parse_ini_file('/var/local/emhttp/var.ini', false, INI_SCANNE
     updateControls();
     message.textContent = '';
     try {
-      showState(await request(action, values), action === 'status' || action === 'save');
-      message.textContent = successMessage;
+      const state = await request(action, values);
+      showState(state, action === 'status' || action === 'save');
+      message.textContent = state.message || successMessage;
     } catch (error) {
       message.textContent = error.message;
       if (saved) {
@@ -121,10 +136,12 @@ $syncWebDavVars = @parse_ini_file('/var/local/emhttp/var.ini', false, INI_SCANNE
   }
 
   form.addEventListener('change', updateControls);
+  limit.addEventListener('input', updateControls);
   form.addEventListener('reset', event => {
     event.preventDefault();
     if (busy || !saved) return;
     keys.forEach(key => { form.elements[key].checked = saved[key]; });
+    limit.value = saved.uploadLimit;
     message.textContent = '';
     updateControls();
   });
@@ -132,10 +149,12 @@ $syncWebDavVars = @parse_ini_file('/var/local/emhttp/var.ini', false, INI_SCANNE
     event.preventDefault();
     if (busy || !hasEdits()) return;
     const restart = saved.status === 'Running' &&
-      (saved.storage === 'Standalone' || ['updates', 'preArray'].some(key => form.elements[key].checked !== saved[key]));
+      (saved.storage === 'Standalone' || ['updates', 'preArray'].some(key => form.elements[key].checked !== saved[key]) ||
+        (saved.preArray && limit.value !== saved.uploadLimit));
     if (restart && !window.confirm('Saving these settings will restart WebDAV. Any active transfers will be interrupted. Continue?')) return;
     const values = Object.fromEntries(keys.map(key => [key, form.elements[key].checked ? '1' : '0']));
     values.confirmed = restart ? '1' : '0';
+    values.uploadLimit = form.elements.preArray.checked ? limit.value : saved.uploadLimit;
     apply('save', values, 'Settings saved.');
   });
   service.addEventListener('click', () => {

@@ -17,6 +17,7 @@ ram_uploads=/var/run/sync-webdav-unraid-uploads
 auto_update=0
 pre_array=0
 autostart=0
+upload_limit=256
 standalone_data=
 storage_mode=Array
 log=/var/log/sync-webdav-unraid.log
@@ -112,9 +113,11 @@ load_preferences() {
         IFS= read -r standalone_data < "$config/storage" || fail "Invalid previous storage settings."
     fi
     if [[ -f $config/preferences ]]; then
-        read -r auto_update pre_array autostart < "$config/preferences" ||
+        read -r auto_update pre_array autostart upload_limit < "$config/preferences" ||
             fail "Invalid WebDAV preferences."
-        [[ $auto_update$pre_array$autostart =~ ^[01]{3}$ ]] || fail "Invalid WebDAV preferences."
+        upload_limit=${upload_limit:-256}
+        [[ $auto_update$pre_array$autostart =~ ^[01]{3}$ ]] &&
+            valid_upload_limit "$upload_limit" || fail "Invalid WebDAV preferences."
     else
         if [[ -f $config/enabled ]]; then autostart=1; fi
         if [[ -n $standalone_data ]]; then
@@ -176,17 +179,52 @@ require_storage() {
     esac
 }
 
+valid_upload_limit() {
+    [[ $1 =~ ^[1-9][0-9]{0,4}$ ]] && (( $1 <= 65536 ))
+}
+
+check_upload_budget() {
+    local total_kib
+    total_kib=$(awk '$1 == "MemTotal:" { print $2 }' /proc/meminfo)
+    [[ $total_kib =~ ^[0-9]+$ ]] && (( $1 * 1024 <= total_kib / 4 )) ||
+        fail "The upload limit must fit within one quarter of the host's RAM."
+}
+
+mount_ram_uploads() {
+    local uid=$1 gid=$2 source options
+    check_upload_budget "$upload_limit"
+    [[ ! -L $ram_uploads ]] || fail "Invalid RAM upload directory."
+    options="size=${upload_limit}m,nodev,nosuid,noexec,noswap"
+    if mountpoint -q -- "$ram_uploads"; then
+        source=$(findmnt -nro SOURCE,FSTYPE -M "$ram_uploads") || fail "Could not inspect upload staging."
+        [[ $source == 'sync-webdav-upload tmpfs' ]] || fail "Unexpected mount at the upload directory."
+        mount -o "remount,$options" -- "$ram_uploads" ||
+            fail "Could not resize RAM upload staging. Check whether temporary files are still using it."
+    else
+        install -d -m 0700 -- "$ram_uploads" || fail "Could not create the RAM upload directory."
+        mount -t tmpfs -o "$options,uid=$uid,gid=$gid,mode=0700,nr_inodes=4096" \
+            sync-webdav-upload "$ram_uploads" || fail "Could not mount RAM upload staging."
+    fi
+}
+
+release_ram_uploads() {
+    if mountpoint -q -- "$ram_uploads"; then
+        [[ $(findmnt -nro SOURCE,FSTYPE -M "$ram_uploads") == 'sync-webdav-upload tmpfs' ]] &&
+            umount -- "$ram_uploads"
+    fi
+}
+
 write_preferences() (
     local staged
     mkdir -p -- "$config" || return 1
     staged=$(mktemp "$config/preferences.XXXXXX") || return 1
     trap 'rm -f -- "$staged"' EXIT
-    printf '%s %s %s\n' "$auto_update" "$pre_array" "$autostart" > "$staged" || return 1
+    printf '%s %s %s %s\n' "$auto_update" "$pre_array" "$autostart" "$upload_limit" > "$staged" || return 1
     mv -fT -- "$staged" "$config/preferences"
 )
 
 migrate_profile() (
-    local source=$1 staged= backup= path
+    local source=$1 backup=$2 staged= path
     [[ ! -L $source && ! -L $data ]] || fail "Refusing to migrate a symbolic link."
     [[ -e $source ]] || return 0
     [[ -d $source && -f $config/uid &&
@@ -201,29 +239,67 @@ migrate_profile() (
     chown --reference="$source" -- "$staged" || fail "Could not preserve profile ownership."
     if [[ -e $data ]]; then
         mountpoint -q -- "$data" && fail "Unmount $data before changing storage."
-        backup=$(mktemp -d "${data}.backup.XXXXXX") || fail "Could not prepare the destination backup."
         mv -T -- "$data" "$backup/profile" || fail "Could not preserve the destination profile."
     fi
     if ! mv -T -- "$staged" "$data"; then
-        if [[ -n $backup ]]; then mv -T -- "$backup/profile" "$data"; fi
+        if [[ -d $backup/profile ]]; then mv -T -- "$backup/profile" "$data"; fi
         fail "Could not activate the copied profile."
     fi
     staged=
 )
 
+# Remove only paths selected for this migration, with no mounted descendants.
+remove_migration_copy() {
+    local path=$1 mounts target
+    [[ ! -L $path ]] || return 1
+    [[ -e $path ]] || return 0
+    [[ -d $path && $path == "$(realpath -e -- "$path")" ]] || return 1
+    mounts=$(findmnt -rn -o TARGET) || return 1
+    while IFS= read -r target; do
+        printf -v target '%b' "$target"
+        case $target in
+            "$path"|"$path/"*) return 1 ;;
+        esac
+    done <<< "$mounts"
+    rm -rf --one-file-system -- "$path"
+}
+
+cleanup_migration() {
+    local old_data=$1 old_mode=$2 backup=$3 old_identity=$4
+    local cleanup_failed=0
+    if [[ -e $old_data && ( -z $old_identity || $(stat -c '%d:%i' -- "$old_data") != "$old_identity" ) ]] ||
+        ! remove_migration_copy "$old_data"; then
+        echo "Cleanup incomplete. The previous profile remains at $old_data."
+        cleanup_failed=1
+    elif [[ $old_mode == Boot ]]; then
+        if ! umount -- "$boot_mount" || ! rm -f -- "$boot_image"; then
+            echo "Cleanup incomplete. The previous boot profile image remains at $boot_image."
+            cleanup_failed=1
+        fi
+    fi
+    if [[ -n $backup ]] && ! remove_migration_copy "$backup"; then
+        echo "Cleanup incomplete. The previous destination copy remains at $backup."
+        cleanup_failed=1
+    fi
+    (( ! cleanup_failed ))
+}
+
 # Isolate command failures so the settings operation can restore the old service.
 attempt() ( "$@" )
 
 save_preferences() {
-    [[ $# == 4 && $1$2$3$4 =~ ^[01]{4}$ ]] || fail "Invalid WebDAV settings."
-    local next_auto=$1 next_pre=$2 next_autostart=$3 confirmed=$4
+    [[ $# == 5 && $1$2$3$4 =~ ^[01]{4}$ ]] && valid_upload_limit "$5" ||
+        fail "Invalid WebDAV settings. Enter a whole number from 1 to 65536 MiB."
+    local next_auto=$1 next_pre=$2 next_autostart=$3 confirmed=$4 next_limit=$5
+    local old_limit=$upload_limit backup= old_identity=
+    if (( next_pre )); then check_upload_budget "$next_limit"; fi
     local was_running=0 restart=0 old_data=$data old_upload=$upload_tmp
     local old_mode=$storage_mode old_auto=$auto_update old_pre=$pre_array old_autostart=$autostart
     local changed_storage=0
     if [[ $next_pre != "$pre_array" || $storage_mode == Standalone ]]; then changed_storage=1; fi
     if running; then
         was_running=1
-        if (( changed_storage || next_auto != auto_update )); then
+        if (( changed_storage || next_auto != auto_update || (next_pre && next_limit != upload_limit) )); then
             restart=1
             (( confirmed )) || fail "Confirm the restart before applying these changes."
         fi
@@ -232,25 +308,32 @@ save_preferences() {
         # A fresh setup can opt into boot mode before appdata ever exists.
         if [[ -f $config/uid || -e $old_data || $old_mode == Standalone ]]; then require_storage; fi
         ( pre_array=$next_pre; select_storage; require_storage )
+        if [[ -e $old_data ]]; then
+            old_identity=$(stat -c '%d:%i' -- "$old_data") || fail "Could not identify the previous profile."
+        fi
     fi
     if (( restart )); then stop_service; fi
     if (( changed_storage )); then rm -f -- "$boot_pending"; fi
-    auto_update=$next_auto pre_array=$next_pre autostart=$next_autostart
+    auto_update=$next_auto pre_array=$next_pre autostart=$next_autostart upload_limit=$next_limit
     select_storage
     if { (( ! changed_storage )) ||
-        { [[ $old_mode == Array && ! -f $config/uid && ! -e $old_data ]] || attempt migrate_profile "$old_data"; }; } &&
+        { [[ $old_mode == Array && ! -f $config/uid && ! -e $old_data ]] ||
+            { backup=$(mktemp -d "${data}.backup.XXXXXX") && attempt migrate_profile "$old_data" "$backup"; }; }; } &&
         { (( ! restart )) || attempt start_service; } &&
         attempt write_preferences; then
         if (( ! autostart )); then rm -f -- "$boot_pending"; fi
-        if [[ $old_mode == Boot && $storage_mode == Array ]]; then
-            umount -- "$boot_mount" || echo "The inactive boot profile is still mounted."
+        if (( changed_storage )) && [[ -n $backup ]]; then
+            cleanup_migration "$old_data" "$old_mode" "$backup" "$old_identity" || true
+        fi
+        if [[ $old_mode == Boot && $storage_mode == Array ]] && mountpoint -q -- "$ram_uploads"; then
+            release_ram_uploads || echo "Cleanup incomplete. RAM upload staging is still mounted."
         fi
         echo "Settings saved."
         return
     fi
     if (( restart )); then attempt stop_service || true; fi
     data=$old_data upload_tmp=$old_upload storage_mode=$old_mode
-    auto_update=$old_auto pre_array=$old_pre autostart=$old_autostart
+    auto_update=$old_auto pre_array=$old_pre autostart=$old_autostart upload_limit=$old_limit
     if (( was_running && restart )); then
         attempt start_service || fail "Settings were not saved and WebDAV could not restart. Check the service log."
     fi
@@ -330,7 +413,9 @@ prepare() {
     elif [[ $(stat -c '%g' -- "$data") != "$gid" ]]; then
         chgrp -h -- "$service_group" "$data" || fail "Could not set the WebDAV profile group."
     fi
-    if [[ $data == "$legacy_data" ]]; then
+    if [[ $storage_mode == Boot ]]; then
+        mount_ram_uploads "$uid" "$gid"
+    elif [[ $data == "$legacy_data" ]]; then
         (cd "$data" && as_service mkdir -p -- upload-tmp)
     elif [[ ! -e $upload_tmp ]]; then
         install -d -m 0700 -o "$service_user" -g "$service_group" -- "$upload_tmp" ||
@@ -420,6 +505,9 @@ uninstall_vendor() {
         /bin/sh -s -- --uninstall < "$vendor_uninstaller") ||
         fail "Sync's uninstaller failed. The service account was kept for retry."
 
+    if [[ $storage_mode == Boot ]]; then
+        release_ram_uploads || fail "Could not unmount RAM upload staging."
+    fi
     userdel "$service_user"
     if getent passwd "$service_user" >/dev/null; then
         fail "The service account $service_user still exists."
@@ -581,7 +669,7 @@ show_settings() {
             version=$vendor_version
         fi
     fi
-    printf '%s\n' "$auto_update" "$pre_array" "$autostart" "$state" "$version" "$storage_mode"
+    printf '%s\n' "$auto_update" "$pre_array" "$autostart" "$state" "$version" "$storage_mode" "$upload_limit"
 }
 
 start_service() {

@@ -63,6 +63,7 @@ manifest = f"""<?xml version="1.0" encoding="UTF-8"?>
 <CHANGES>
 ###2026.12.05
 - Add WebDAV settings and service controls, optional vendor updates, and an OS-drive profile for pre-array access.
+- Limit RAM upload staging and remove previous profile copies after storage migration.
 ###2026.12.03d
 - Reuse the dedicated account and group, allocate missing IDs, and detect saved profile ownership conflicts.
 ###2026.12.03c

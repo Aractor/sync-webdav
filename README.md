@@ -29,11 +29,12 @@ The page displays the service status, active WebDAV version when running, and cu
 |---|---|
 | **Enable auto updates** | Enables Sync.com's updater for the service account. Updated executables persist with its profile. With the setting off, WebDAV uses the plugin's verified pinned version. |
 | **Make available before array is started** | Keeps persistent WebDAV state in a 256 MiB filesystem image on the Unraid OS drive. Temporary uploads use RAM and are limited by available RAM-backed filesystem space. With the setting off, WebDAV uses appdata and follows the array lifecycle. |
+| **Maximum file size (MiB)** | Visible in pre-array mode. Sets the shared RAM upload staging limit, 256 MiB by default, with a ceiling of one quarter of host RAM. Concurrent uploads share the capacity. |
 | **Enable WebDAV Autostart** | Starts WebDAV at boot in pre-array mode, or at array startup in appdata mode. |
 
 Click **Save Changes** to apply checkbox edits or **Reset** to discard them. Confirm if applying the changes requires restarting a running service. **Stop WebDAV** warns about active transfers and stops the service after confirmation. **Start WebDAV** starts it immediately using the saved settings. Start and stop leave checkbox preferences untouched.
 
-When switching storage modes, have the array running if an existing appdata profile must be read, or if moving back to appdata. Finish active transfers before migrating. The plugin copies credentials and keeps the source profile for recovery. If you tested the earlier standalone-disk development build, keep that disk mounted for the first save so the plugin can migrate the profile. Protect the OS drive and its backups because the profile contains saved Sync session data.
+When switching storage modes, have the array running if an existing appdata profile must be read, or if moving back to appdata. Finish active transfers before migrating. The plugin copies credentials and removes the previous profile after the new settings are saved and any required restart succeeds. If cleanup is blocked, the Settings page reports the remaining path. If you tested the earlier standalone-disk development build, keep that disk mounted for the first save so the plugin can migrate the profile. Protect the OS drive and its backups because the profile contains saved Sync session data.
 
 For a real pre-array check, reboot with Unraid array autostart off and run the authenticated check above before starting the array.
 

@@ -36,6 +36,7 @@ SOFTWARE.
 <CHANGES>
 ###2026.12.05
 - Add WebDAV settings and service controls, optional vendor updates, and an OS-drive profile for pre-array access.
+- Limit RAM upload staging and remove previous profile copies after storage migration.
 ###2026.12.03d
 - Reuse the dedicated account and group, allocate missing IDs, and detect saved profile ownership conflicts.
 ###2026.12.03c
@@ -66,7 +67,7 @@ SOFTWARE.
 
 <!-- Install the command for sign-in, configuration, and service control. -->
 <FILE Name="/usr/local/emhttp/plugins/sync-webdav-unraid/scripts/sync-webdav-unraid" Mode="0755">
-<SHA256>ebe0b9abc5d0ef3917ae56e886fb0e94e0e326e49556fea02f3b25d12dd9eadc</SHA256>
+<SHA256>fb75c1e529ee606560bf19bb2335df31d231910f1fd4977ac26b090b2a1b0460</SHA256>
 <INLINE>#!/bin/bash
 set -euo pipefail
 umask 077
@@ -86,6 +87,7 @@ ram_uploads=/var/run/sync-webdav-unraid-uploads
 auto_update=0
 pre_array=0
 autostart=0
+upload_limit=256
 standalone_data=
 storage_mode=Array
 log=/var/log/sync-webdav-unraid.log
@@ -181,9 +183,11 @@ load_preferences() {
         IFS= read -r standalone_data &lt; "$config/storage" || fail "Invalid previous storage settings."
     fi
     if [[ -f $config/preferences ]]; then
-        read -r auto_update pre_array autostart &lt; "$config/preferences" ||
+        read -r auto_update pre_array autostart upload_limit &lt; "$config/preferences" ||
             fail "Invalid WebDAV preferences."
-        [[ $auto_update$pre_array$autostart =~ ^[01]{3}$ ]] || fail "Invalid WebDAV preferences."
+        upload_limit=${upload_limit:-256}
+        [[ $auto_update$pre_array$autostart =~ ^[01]{3}$ ]] &amp;&amp;
+            valid_upload_limit "$upload_limit" || fail "Invalid WebDAV preferences."
     else
         if [[ -f $config/enabled ]]; then autostart=1; fi
         if [[ -n $standalone_data ]]; then
@@ -245,17 +249,52 @@ require_storage() {
     esac
 }
 
+valid_upload_limit() {
+    [[ $1 =~ ^[1-9][0-9]{0,4}$ ]] &amp;&amp; (( $1 &lt;= 65536 ))
+}
+
+check_upload_budget() {
+    local total_kib
+    total_kib=$(awk '$1 == "MemTotal:" { print $2 }' /proc/meminfo)
+    [[ $total_kib =~ ^[0-9]+$ ]] &amp;&amp; (( $1 * 1024 &lt;= total_kib / 4 )) ||
+        fail "The upload limit must fit within one quarter of the host's RAM."
+}
+
+mount_ram_uploads() {
+    local uid=$1 gid=$2 source options
+    check_upload_budget "$upload_limit"
+    [[ ! -L $ram_uploads ]] || fail "Invalid RAM upload directory."
+    options="size=${upload_limit}m,nodev,nosuid,noexec,noswap"
+    if mountpoint -q -- "$ram_uploads"; then
+        source=$(findmnt -nro SOURCE,FSTYPE -M "$ram_uploads") || fail "Could not inspect upload staging."
+        [[ $source == 'sync-webdav-upload tmpfs' ]] || fail "Unexpected mount at the upload directory."
+        mount -o "remount,$options" -- "$ram_uploads" ||
+            fail "Could not resize RAM upload staging. Check whether temporary files are still using it."
+    else
+        install -d -m 0700 -- "$ram_uploads" || fail "Could not create the RAM upload directory."
+        mount -t tmpfs -o "$options,uid=$uid,gid=$gid,mode=0700,nr_inodes=4096" \
+            sync-webdav-upload "$ram_uploads" || fail "Could not mount RAM upload staging."
+    fi
+}
+
+release_ram_uploads() {
+    if mountpoint -q -- "$ram_uploads"; then
+        [[ $(findmnt -nro SOURCE,FSTYPE -M "$ram_uploads") == 'sync-webdav-upload tmpfs' ]] &amp;&amp;
+            umount -- "$ram_uploads"
+    fi
+}
+
 write_preferences() (
     local staged
     mkdir -p -- "$config" || return 1
     staged=$(mktemp "$config/preferences.XXXXXX") || return 1
     trap 'rm -f -- "$staged"' EXIT
-    printf '%s %s %s\n' "$auto_update" "$pre_array" "$autostart" &gt; "$staged" || return 1
+    printf '%s %s %s %s\n' "$auto_update" "$pre_array" "$autostart" "$upload_limit" &gt; "$staged" || return 1
     mv -fT -- "$staged" "$config/preferences"
 )
 
 migrate_profile() (
-    local source=$1 staged= backup= path
+    local source=$1 backup=$2 staged= path
     [[ ! -L $source &amp;&amp; ! -L $data ]] || fail "Refusing to migrate a symbolic link."
     [[ -e $source ]] || return 0
     [[ -d $source &amp;&amp; -f $config/uid &amp;&amp;
@@ -270,29 +309,67 @@ migrate_profile() (
     chown --reference="$source" -- "$staged" || fail "Could not preserve profile ownership."
     if [[ -e $data ]]; then
         mountpoint -q -- "$data" &amp;&amp; fail "Unmount $data before changing storage."
-        backup=$(mktemp -d "${data}.backup.XXXXXX") || fail "Could not prepare the destination backup."
         mv -T -- "$data" "$backup/profile" || fail "Could not preserve the destination profile."
     fi
     if ! mv -T -- "$staged" "$data"; then
-        if [[ -n $backup ]]; then mv -T -- "$backup/profile" "$data"; fi
+        if [[ -d $backup/profile ]]; then mv -T -- "$backup/profile" "$data"; fi
         fail "Could not activate the copied profile."
     fi
     staged=
 )
 
+# Remove only paths selected for this migration, with no mounted descendants.
+remove_migration_copy() {
+    local path=$1 mounts target
+    [[ ! -L $path ]] || return 1
+    [[ -e $path ]] || return 0
+    [[ -d $path &amp;&amp; $path == "$(realpath -e -- "$path")" ]] || return 1
+    mounts=$(findmnt -rn -o TARGET) || return 1
+    while IFS= read -r target; do
+        printf -v target '%b' "$target"
+        case $target in
+            "$path"|"$path/"*) return 1 ;;
+        esac
+    done &lt;&lt;&lt; "$mounts"
+    rm -rf --one-file-system -- "$path"
+}
+
+cleanup_migration() {
+    local old_data=$1 old_mode=$2 backup=$3 old_identity=$4
+    local cleanup_failed=0
+    if [[ -e $old_data &amp;&amp; ( -z $old_identity || $(stat -c '%d:%i' -- "$old_data") != "$old_identity" ) ]] ||
+        ! remove_migration_copy "$old_data"; then
+        echo "Cleanup incomplete. The previous profile remains at $old_data."
+        cleanup_failed=1
+    elif [[ $old_mode == Boot ]]; then
+        if ! umount -- "$boot_mount" || ! rm -f -- "$boot_image"; then
+            echo "Cleanup incomplete. The previous boot profile image remains at $boot_image."
+            cleanup_failed=1
+        fi
+    fi
+    if [[ -n $backup ]] &amp;&amp; ! remove_migration_copy "$backup"; then
+        echo "Cleanup incomplete. The previous destination copy remains at $backup."
+        cleanup_failed=1
+    fi
+    (( ! cleanup_failed ))
+}
+
 # Isolate command failures so the settings operation can restore the old service.
 attempt() ( "$@" )
 
 save_preferences() {
-    [[ $# == 4 &amp;&amp; $1$2$3$4 =~ ^[01]{4}$ ]] || fail "Invalid WebDAV settings."
-    local next_auto=$1 next_pre=$2 next_autostart=$3 confirmed=$4
+    [[ $# == 5 &amp;&amp; $1$2$3$4 =~ ^[01]{4}$ ]] &amp;&amp; valid_upload_limit "$5" ||
+        fail "Invalid WebDAV settings. Enter a whole number from 1 to 65536 MiB."
+    local next_auto=$1 next_pre=$2 next_autostart=$3 confirmed=$4 next_limit=$5
+    local old_limit=$upload_limit backup= old_identity=
+    if (( next_pre )); then check_upload_budget "$next_limit"; fi
     local was_running=0 restart=0 old_data=$data old_upload=$upload_tmp
     local old_mode=$storage_mode old_auto=$auto_update old_pre=$pre_array old_autostart=$autostart
     local changed_storage=0
     if [[ $next_pre != "$pre_array" || $storage_mode == Standalone ]]; then changed_storage=1; fi
     if running; then
         was_running=1
-        if (( changed_storage || next_auto != auto_update )); then
+        if (( changed_storage || next_auto != auto_update || (next_pre &amp;&amp; next_limit != upload_limit) )); then
             restart=1
             (( confirmed )) || fail "Confirm the restart before applying these changes."
         fi
@@ -301,25 +378,32 @@ save_preferences() {
         # A fresh setup can opt into boot mode before appdata ever exists.
         if [[ -f $config/uid || -e $old_data || $old_mode == Standalone ]]; then require_storage; fi
         ( pre_array=$next_pre; select_storage; require_storage )
+        if [[ -e $old_data ]]; then
+            old_identity=$(stat -c '%d:%i' -- "$old_data") || fail "Could not identify the previous profile."
+        fi
     fi
     if (( restart )); then stop_service; fi
     if (( changed_storage )); then rm -f -- "$boot_pending"; fi
-    auto_update=$next_auto pre_array=$next_pre autostart=$next_autostart
+    auto_update=$next_auto pre_array=$next_pre autostart=$next_autostart upload_limit=$next_limit
     select_storage
     if { (( ! changed_storage )) ||
-        { [[ $old_mode == Array &amp;&amp; ! -f $config/uid &amp;&amp; ! -e $old_data ]] || attempt migrate_profile "$old_data"; }; } &amp;&amp;
+        { [[ $old_mode == Array &amp;&amp; ! -f $config/uid &amp;&amp; ! -e $old_data ]] ||
+            { backup=$(mktemp -d "${data}.backup.XXXXXX") &amp;&amp; attempt migrate_profile "$old_data" "$backup"; }; }; } &amp;&amp;
         { (( ! restart )) || attempt start_service; } &amp;&amp;
         attempt write_preferences; then
         if (( ! autostart )); then rm -f -- "$boot_pending"; fi
-        if [[ $old_mode == Boot &amp;&amp; $storage_mode == Array ]]; then
-            umount -- "$boot_mount" || echo "The inactive boot profile is still mounted."
+        if (( changed_storage )) &amp;&amp; [[ -n $backup ]]; then
+            cleanup_migration "$old_data" "$old_mode" "$backup" "$old_identity" || true
+        fi
+        if [[ $old_mode == Boot &amp;&amp; $storage_mode == Array ]] &amp;&amp; mountpoint -q -- "$ram_uploads"; then
+            release_ram_uploads || echo "Cleanup incomplete. RAM upload staging is still mounted."
         fi
         echo "Settings saved."
         return
     fi
     if (( restart )); then attempt stop_service || true; fi
     data=$old_data upload_tmp=$old_upload storage_mode=$old_mode
-    auto_update=$old_auto pre_array=$old_pre autostart=$old_autostart
+    auto_update=$old_auto pre_array=$old_pre autostart=$old_autostart upload_limit=$old_limit
     if (( was_running &amp;&amp; restart )); then
         attempt start_service || fail "Settings were not saved and WebDAV could not restart. Check the service log."
     fi
@@ -399,7 +483,9 @@ prepare() {
     elif [[ $(stat -c '%g' -- "$data") != "$gid" ]]; then
         chgrp -h -- "$service_group" "$data" || fail "Could not set the WebDAV profile group."
     fi
-    if [[ $data == "$legacy_data" ]]; then
+    if [[ $storage_mode == Boot ]]; then
+        mount_ram_uploads "$uid" "$gid"
+    elif [[ $data == "$legacy_data" ]]; then
         (cd "$data" &amp;&amp; as_service mkdir -p -- upload-tmp)
     elif [[ ! -e $upload_tmp ]]; then
         install -d -m 0700 -o "$service_user" -g "$service_group" -- "$upload_tmp" ||
@@ -489,6 +575,9 @@ uninstall_vendor() {
         /bin/sh -s -- --uninstall &lt; "$vendor_uninstaller") ||
         fail "Sync's uninstaller failed. The service account was kept for retry."
 
+    if [[ $storage_mode == Boot ]]; then
+        release_ram_uploads || fail "Could not unmount RAM upload staging."
+    fi
     userdel "$service_user"
     if getent passwd "$service_user" &gt;/dev/null; then
         fail "The service account $service_user still exists."
@@ -650,7 +739,7 @@ show_settings() {
             version=$vendor_version
         fi
     fi
-    printf '%s\n' "$auto_update" "$pre_array" "$autostart" "$state" "$version" "$storage_mode"
+    printf '%s\n' "$auto_update" "$pre_array" "$autostart" "$state" "$version" "$storage_mode" "$upload_limit"
 }
 
 start_service() {
@@ -807,7 +896,7 @@ esac
 
 <!-- Add the Settings page with status and setup instructions. -->
 <FILE Name="/usr/local/emhttp/plugins/sync-webdav-unraid/SyncWebDAV.page" Mode="0644">
-<SHA256>a7335db9bc549569b2fe7f3b4868b0a34fcc7d7d6439090cd52927b75c21315c</SHA256>
+<SHA256>b10703e194b74307323f2fb1e657e2a4b8fd897ba6b105a1a5763a0edd99535c</SHA256>
 <INLINE>Menu="NetworkSettings"
 Title="Sync.com WebDAV"
 Icon="cloud"
@@ -852,7 +941,13 @@ $syncWebDavVars = @parse_ini_file('/var/local/emhttp/var.ini', false, INI_SCANNE
     &lt;/p&gt;
     &lt;p&gt;
       &lt;label&gt;&lt;input type="checkbox" name="preArray" disabled&gt; Make available before array is started&lt;/label&gt;&lt;br&gt;
-      Store persistent data on the OS drive and stage uploads in RAM.
+      Store persistent data on the OS drive and stage uploads in RAM. Switching storage removes the previous profile copy after migration.
+    &lt;/p&gt;
+    &lt;p id="sync-webdav-limit-row" hidden&gt;
+      &lt;label for="sync-webdav-limit"&gt;Maximum file size (MiB)&lt;/label&gt;
+      &lt;input id="sync-webdav-limit" type="text" name="uploadLimit" inputmode="numeric"
+             pattern="[1-9][0-9]{0,4}" maxlength="5" required disabled&gt;&lt;br&gt;
+      Uploads share this RAM staging limit. Concurrent uploads can reduce the space available per file.
     &lt;/p&gt;
     &lt;p&gt;
       &lt;label&gt;&lt;input type="checkbox" name="autostart" disabled&gt; Enable WebDAV Autostart&lt;/label&gt;&lt;br&gt;
@@ -869,6 +964,8 @@ $syncWebDavVars = @parse_ini_file('/var/local/emhttp/var.ini', false, INI_SCANNE
   const form = document.getElementById('sync-webdav-form');
   const service = document.getElementById('sync-webdav-service');
   const message = document.getElementById('sync-webdav-message');
+  const limitRow = document.getElementById('sync-webdav-limit-row');
+  const limit = form.elements.uploadLimit;
   const keys = ['updates', 'preArray', 'autostart'];
   const storageLabels = {
     Array: 'Array-backed appdata',
@@ -879,11 +976,14 @@ $syncWebDavVars = @parse_ini_file('/var/local/emhttp/var.ini', false, INI_SCANNE
   let busy = false;
 
   function hasEdits() {
-    return saved &amp;&amp; keys.some(key =&gt; form.elements[key].checked !== saved[key]);
+    return saved &amp;&amp; (keys.some(key =&gt; form.elements[key].checked !== saved[key]) ||
+      (form.elements.preArray.checked &amp;&amp; limit.value !== saved.uploadLimit));
   }
 
   function updateControls() {
     keys.forEach(key =&gt; { form.elements[key].disabled = busy || !saved; });
+    limitRow.hidden = !saved || !form.elements.preArray.checked;
+    limit.disabled = busy || limitRow.hidden;
     form.querySelectorAll('button').forEach(button =&gt; { button.disabled = busy || !hasEdits(); });
     service.hidden = !saved;
     service.disabled = busy || !saved;
@@ -895,7 +995,10 @@ $syncWebDavVars = @parse_ini_file('/var/local/emhttp/var.ini', false, INI_SCANNE
     document.getElementById('sync-webdav-status').textContent = state.status;
     document.getElementById('sync-webdav-version').textContent = state.version;
     document.getElementById('sync-webdav-storage').textContent = storageLabels[state.storage] || 'Unknown';
-    if (restoreChecks) keys.forEach(key =&gt; { form.elements[key].checked = state[key]; });
+    if (restoreChecks) {
+      keys.forEach(key =&gt; { form.elements[key].checked = state[key]; });
+      limit.value = state.uploadLimit;
+    }
   }
 
   async function request(action, values = {}) {
@@ -911,8 +1014,9 @@ $syncWebDavVars = @parse_ini_file('/var/local/emhttp/var.ini', false, INI_SCANNE
     updateControls();
     message.textContent = '';
     try {
-      showState(await request(action, values), action === 'status' || action === 'save');
-      message.textContent = successMessage;
+      const state = await request(action, values);
+      showState(state, action === 'status' || action === 'save');
+      message.textContent = state.message || successMessage;
     } catch (error) {
       message.textContent = error.message;
       if (saved) {
@@ -931,10 +1035,12 @@ $syncWebDavVars = @parse_ini_file('/var/local/emhttp/var.ini', false, INI_SCANNE
   }
 
   form.addEventListener('change', updateControls);
+  limit.addEventListener('input', updateControls);
   form.addEventListener('reset', event =&gt; {
     event.preventDefault();
     if (busy || !saved) return;
     keys.forEach(key =&gt; { form.elements[key].checked = saved[key]; });
+    limit.value = saved.uploadLimit;
     message.textContent = '';
     updateControls();
   });
@@ -942,10 +1048,12 @@ $syncWebDavVars = @parse_ini_file('/var/local/emhttp/var.ini', false, INI_SCANNE
     event.preventDefault();
     if (busy || !hasEdits()) return;
     const restart = saved.status === 'Running' &amp;&amp;
-      (saved.storage === 'Standalone' || ['updates', 'preArray'].some(key =&gt; form.elements[key].checked !== saved[key]));
+      (saved.storage === 'Standalone' || ['updates', 'preArray'].some(key =&gt; form.elements[key].checked !== saved[key]) ||
+        (saved.preArray &amp;&amp; limit.value !== saved.uploadLimit));
     if (restart &amp;&amp; !window.confirm('Saving these settings will restart WebDAV. Any active transfers will be interrupted. Continue?')) return;
     const values = Object.fromEntries(keys.map(key =&gt; [key, form.elements[key].checked ? '1' : '0']));
     values.confirmed = restart ? '1' : '0';
+    values.uploadLimit = form.elements.preArray.checked ? limit.value : saved.uploadLimit;
     apply('save', values, 'Settings saved.');
   });
   service.addEventListener('click', () =&gt; {
@@ -961,7 +1069,7 @@ $syncWebDavVars = @parse_ini_file('/var/local/emhttp/var.ini', false, INI_SCANNE
 </INLINE>
 </FILE>
 <FILE Name="/usr/local/emhttp/plugins/sync-webdav-unraid/settings.php" Mode="0644">
-<SHA256>9ced3d9c3888290bb202c266980a88e20033fbab1fbe7ae0636da01e614fad97</SHA256>
+<SHA256>9892f6cf4f305281a0d183ceaee382cca7cb2d84650fe0ce6bec0c53ede8c58e</SHA256>
 <INLINE>&lt;?php
 header('Content-Type: application/json; charset=utf-8');
 header('Cache-Control: no-store');
@@ -1004,6 +1112,11 @@ switch ($_POST['action'] ?? '') {
             }
             $operation .= ' ' . escapeshellarg($value);
         }
+        $limit = $_POST['uploadLimit'] ?? null;
+        if (!is_string($limit) || !preg_match('/\A[1-9][0-9]{0,4}\z/', $limit) || (int)$limit &gt; 65536) {
+            respond(400, ['error' =&gt; 'Enter a maximum file size of 1 to 65536 MiB.']);
+        }
+        $operation .= ' ' . escapeshellarg($limit);
         break;
     default:
         respond(400, ['error' =&gt; 'Unknown WebDAV action.']);
@@ -1017,10 +1130,10 @@ if ($operation !== 'show-settings') {
 }
 
 exec($command . 'show-settings 2&gt;&amp;1', $state, $exitCode);
-if ($exitCode !== 0 || count($state) !== 6) {
+if ($exitCode !== 0 || count($state) !== 7) {
     respond(503, ['error' =&gt; 'Could not read the current WebDAV service status.']);
 }
-[$updates, $preArray, $autostart, $status, $version, $storage] = $state;
+[$updates, $preArray, $autostart, $status, $version, $storage, $uploadLimit] = $state;
 respond(200, [
     'updates' =&gt; $updates === '1',
     'preArray' =&gt; $preArray === '1',
@@ -1028,6 +1141,8 @@ respond(200, [
     'status' =&gt; $status,
     'version' =&gt; $version,
     'storage' =&gt; $storage,
+    'uploadLimit' =&gt; $uploadLimit,
+    'message' =&gt; isset($output) &amp;&amp; ($_POST['action'] ?? '') === 'save' ? implode("\n", $output) : '',
 ]);
 </INLINE>
 </FILE>
