@@ -1,6 +1,6 @@
 # Sync.com WebDAV for Unraid
 
-This plugin installs Sync.com’s official Linux WebDAV server and runs it as `syncwebdav` with a private primary group and no supplementary groups. It targets Unraid 7 and can run before the array starts when the Sync profile and temporary upload files are on independently mounted local storage.
+This plugin installs Sync.com’s official Linux WebDAV server and runs it as `syncwebdav` with a private primary group and no supplementary groups. It targets Unraid 7 and can run before the array starts when pre-array mode is enabled.
 
 ## Install and sign in
 
@@ -8,12 +8,10 @@ Copy [`sync-webdav-unraid.plg`](sync-webdav-unraid.plg) to your server, keeping 
 
 ```sh
 plugin install /path/to/sync-webdav-unraid.plg
-sync-webdav-unraid configure-storage /mnt/disks/syncdisk/profile /mnt/disks/syncdisk/uploads
 sync-webdav-unraid login
-sync-webdav-unraid enable
 ```
 
-Replace the example paths with two unused directories directly under mounted local filesystems at `/mnt/disks/…` or `/srv/…`. Both paths can be on the same standalone disk. Mount the disk independently of the Unraid array and keep it mounted while the service runs. Supported filesystems are ext4, XFS, Btrfs, and ZFS. The mount paths and their parent directories must be owned by root and writable only by root. Keep the profile private and size the upload filesystem for your workloads. The plugin checks for the configured mounts for up to two minutes during boot autostart. If mounting takes longer, run `sync-webdav-unraid start` after the mounts are ready.
+For default array-backed storage, start the array before signing in. To set up pre-array access, first open **Settings → Sync.com WebDAV**, check **Make available before array is started**, and click **Save Changes**. After sign-in, click **Start WebDAV**. To start automatically next time, check **Enable WebDAV Autostart** and save.
 
 During login, open the Sync.com URL in your browser and paste the authorization code into the Unraid terminal. Save the generated WebDAV password when it appears. Plugin installation detects the server CPU and downloads the matching Sync WebDAV 1.2.3 Linux executable (x86-64 or ARM64). It checks the binary against the SHA-256 pinned in the plugin, then installs it before sign-in. The verified download is cached on the boot drive for use after reboot.
 
@@ -23,19 +21,21 @@ Connect a WebDAV client running on Unraid to `http://127.0.0.1:4918/` with usern
 curl --noproxy '*' --user sync -X PROPFIND -H 'Depth: 1' -i http://127.0.0.1:4918/
 ```
 
-The Settings page displays status and setup commands. `sync-webdav-unraid status` and `sync-webdav-unraid logs` show the current state and the most recent startup log. To verify boot autostart, reboot with Unraid array autostart off and run the authenticated check before starting the array.
+## Settings
 
-## Move an existing installation off the array
+The page displays the service status, active WebDAV version when running, and current storage mode.
 
-Mount the standalone storage, start the array once, and finish any in-progress uploads. Then stop WebDAV and run:
+| Setting | Behavior |
+|---|---|
+| **Enable auto updates** | Enables Sync.com's updater for the service account. Updated executables persist with its profile. With the setting off, WebDAV uses the plugin's verified pinned version. |
+| **Make available before array is started** | Keeps persistent WebDAV state in a 256 MiB filesystem image on the Unraid OS drive. Temporary uploads use RAM and are limited by available RAM-backed filesystem space. With the setting off, WebDAV uses appdata and follows the array lifecycle. |
+| **Enable WebDAV Autostart** | Starts WebDAV at boot in pre-array mode, or at array startup in appdata mode. |
 
-```sh
-sync-webdav-unraid stop
-sync-webdav-unraid configure-storage /mnt/disks/syncdisk/profile /mnt/disks/syncdisk/uploads
-sync-webdav-unraid enable
-```
+Click **Save Changes** to apply checkbox edits or **Reset** to discard them. Confirm if applying the changes requires restarting a running service. **Stop WebDAV** warns about active transfers and stops the service after confirmation. **Start WebDAV** starts it immediately using the saved settings. Start and stop leave checkbox preferences untouched.
 
-The plugin copies the existing profile and credentials and keeps the original appdata directory as a backup. Temporary uploads stay in the original directory. The service keeps its port, network settings, and WebDAV password. Verify access with the array stopped before retiring the old backup. Installations that have yet to migrate continue using the legacy array hooks.
+When switching storage modes, have the array running if an existing appdata profile must be read, or if moving back to appdata. Finish active transfers before migrating. The plugin copies credentials and keeps the source profile for recovery. If you tested the earlier standalone-disk development build, keep that disk mounted for the first save so the plugin can migrate the profile. Protect the OS drive and its backups because the profile contains saved Sync session data.
+
+For a real pre-array check, reboot with Unraid array autostart off and run the authenticated check above before starting the array.
 
 ## Network access and scope
 
@@ -59,12 +59,11 @@ Run `sync-webdav-unraid <command>` from the Unraid root terminal. Mount the conf
 | `install` | Installs or repairs the pinned executable. Unraid runs this automatically during plugin installation. |
 | `login` | Starts browser-based Sync.com sign-in and saves the default profile. Save the generated WebDAV password when it appears. |
 | `configure PORT ALLOW SCOPE` | Saves the listener port, allowed client IPs or CIDR blocks, and Sync folder scope. Stop the service before changing settings. |
-| `configure-storage PROFILE_DIR UPLOAD_TEMP_DIR` | Sets the profile and upload directories while WebDAV is stopped. Copies a legacy profile on first setup. |
 | `start` | Starts WebDAV using the saved settings. |
 | `stop` | Stops WebDAV for the current boot. If autostart is enabled, it starts again at the next boot. |
 | `enable` | Starts WebDAV and enables autostart after startup succeeds. |
-| `disable` | Turns off boot autostart and stops WebDAV. |
-| `status` | Shows whether WebDAV is running and whether boot autostart is enabled. |
+| `disable` | Turns off WebDAV autostart and stops WebDAV. |
+| `status` | Shows whether WebDAV is running and whether WebDAV autostart is enabled. |
 | `logs` | Prints the last 60 lines of the most recent server log from the current boot. |
 | `reset-password` | Replaces the WebDAV client password. Stop the service first, then restart it and update your clients with the new password. |
 | `logout` | Removes the saved Sync.com sign-in for the default profile. Stop the service first. Run `login` to reconnect. |
@@ -96,11 +95,11 @@ Use `none` for local access, or enter a comma-separated list of trusted IP addre
 
 - Upgrading from an older plugin moves the existing service account out of the shared `users` group while preserving its UID and saved Sync profile. If the service is running, the plugin restarts it to apply the new group.
 
-- The plugin turns vendor automatic updates off before starting WebDAV. The plugin release controls the executable version.
-- `sync-webdav-unraid disable` stops the service and turns off boot autostart.
+- The plugin pins the executable by default. The vendor updater is used only when **Enable auto updates** is checked.
+- `sync-webdav-unraid disable` stops the service and turns off WebDAV autostart.
 - Stop the service before running `sync-webdav-unraid reset-password`, `sync-webdav-unraid logout`, or `sync-webdav-unraid update`. Start it again after rotating credentials or updating.
 - Remove the plugin from the Unraid Plugins page or run `plugin remove sync-webdav-unraid.plg`. With the configured storage mounted, removal stops the service and runs the SHA-256-pinned Sync uninstaller under the dedicated account. This deletes local Sync profiles, sign-in sessions, and WebDAV passwords. The plugin then removes the account, its private group, and the cached executables. Files on Sync.com remain available through Sync. Reinstalling requires signing in again.
-- Back up the profile and the plugin configuration under `/boot/config/plugins/sync-webdav-unraid`. Protect the profile backup because it contains saved session data. Stop WebDAV before unmounting either configured filesystem.
+- Back up the profile and the plugin configuration under `/boot/config/plugins/sync-webdav-unraid`. Protect the profile backup because it contains saved session data. Stop WebDAV before taking a filesystem-level backup of the boot profile image.
 
 Run `python3 build.py` after editing the sources to regenerate the standalone manifest. Sync.com supplies its binary at installation time.
 

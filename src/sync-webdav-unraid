@@ -8,9 +8,17 @@ legacy_data=/mnt/user/appdata/sync-webdav-unraid
 data=$legacy_data
 upload_tmp="$data/upload-tmp"
 vendor=/usr/local/libexec/sync-webdav-unraid/sync-webdav
-legacy_vendor="$legacy_data/.sync-webdav/bin/sync-webdav"
 vendor_version=1.2.3
 config=/boot/config/plugins/sync-webdav-unraid
+boot_mount=/var/lib/sync-webdav-unraid
+boot_data="$boot_mount/profile"
+boot_image="$config/profile.img"
+ram_uploads=/var/run/sync-webdav-unraid-uploads
+auto_update=0
+pre_array=0
+autostart=0
+standalone_data=
+storage_mode=Array
 log=/var/log/sync-webdav-unraid.log
 boot_log=/var/log/sync-webdav-unraid-boot.log
 boot_pending=/var/run/sync-webdav-unraid.boot
@@ -27,9 +35,7 @@ Usage: sync-webdav-unraid COMMAND
   configure PORT ALLOW SCOPE
                             Set port, allowed IPs, and scope while stopped
                             Examples: 4918 none ''   or   4918 192.168.1.0/24 vault/
-  configure-storage PROFILE_DIR UPLOAD_TEMP_DIR
-                            Set storage and copy an existing profile while stopped
-  enable | disable          Start/stop the service and set boot autostart
+  enable | disable          Start/stop the service and set WebDAV autostart
   start | stop              Start or stop for this boot session
   status | logs             Show service state or recent server output
   uninstall                 Remove the local Sync installation and service account
@@ -43,20 +49,25 @@ USAGE
 account_ok() {
     local entry
     entry=$(getent passwd "$service_user") || return 1
-    [[ $entry == *":$data:/bin/false" || $entry == *":$legacy_data:/bin/false" ]]
+    [[ $entry == *":$data:/bin/false" || $entry == *":$legacy_data:/bin/false" ||
+        $entry == *":$boot_data:/bin/false" ||
+        ( -n $standalone_data && $entry == *":$standalone_data:/bin/false" ) ]]
 }
 
 service_pids() {
     account_ok || return 1
-    local pid executable legacy_path
-    legacy_path=$(readlink -f -- "$legacy_vendor") || legacy_path=$legacy_vendor
+    local pid executable
     # The vendor can rename its main thread, so match the executable instead.
     while IFS= read -r pid; do
         executable=$(readlink -- "/proc/$pid/exe") || continue
-        if [[ ${executable% (deleted)} == "$vendor" ||
-              ${executable% (deleted)} == "$legacy_path" ]]; then
-            printf '%s\n' "$pid"
-        fi
+        case ${executable% (deleted)} in
+            "$vendor"|"$data/.sync-webdav/bin/sync-webdav"|"$boot_data/.sync-webdav/bin/sync-webdav"|"$legacy_data/.sync-webdav/bin/sync-webdav")
+                printf '%s\n' "$pid"
+                ;;
+            "${standalone_data:-/dev/null}/.sync-webdav/bin/sync-webdav")
+                printf '%s\n' "$pid"
+                ;;
+        esac
     done < <(pgrep -u "$service_user")
 }
 
@@ -96,85 +107,158 @@ storage_path_available() {
     done
 }
 
-storage_available() {
-    [[ $data != "$upload_tmp" && $data != "$upload_tmp/"* && $upload_tmp != "$data/"* ]] &&
-        storage_path_available "$data" && storage_path_available "$upload_tmp"
-}
-
-load_storage() {
-    [[ -f $config/storage ]] || return 1
-    {
-        IFS= read -r data &&
-        IFS= read -r upload_tmp
-    } < "$config/storage" || fail "Invalid storage settings."
-}
-
-require_storage() {
-    storage_available ||
-        fail "Mount the configured local storage and check its paths and permissions. Run configure-storage for initial setup."
-}
-
-configure_storage() (
-    [[ $# == 2 ]] || fail "Usage: sync-webdav-unraid configure-storage PROFILE_DIR UPLOAD_TEMP_DIR"
-    running && fail "Stop Sync WebDAV before changing storage."
-    local old_data=$data staged= settings_tmp= path migrated=0
-    trap '[[ -z $staged ]] || rm -rf -- "$staged"; [[ -z $settings_tmp ]] || rm -f -- "$settings_tmp"' EXIT
-    data=$1 upload_tmp=$2
-    require_storage
+load_preferences() {
     if [[ -f $config/storage ]]; then
-        [[ $data == "$old_data" ]] || fail "The profile directory is already configured."
-    else
-        [[ ! -e $upload_tmp ]] || fail "Use a new directory for upload staging."
+        IFS= read -r standalone_data < "$config/storage" || fail "Invalid previous storage settings."
     fi
-    if [[ ! -f $config/storage && -f $config/uid ]]; then
-        appdata_available ||
-            fail "Start the array once so the plugin can check for and copy the existing profile."
-        if [[ -e $legacy_data || -L $legacy_data ]]; then
-            local uid
-            uid=$(cat -- "$config/uid")
-            [[ $uid =~ ^[1-9][0-9]{0,8}$ && ! -L $legacy_data && -d $legacy_data &&
-                $(stat -c '%u:%a' -- "$legacy_data") == "$uid:700" ]] ||
-                fail "The existing profile must match the saved UID and have mode 0700."
-            staged=$(mktemp -d "${data}.XXXXXX")
-            shopt -s dotglob nullglob
-            for path in "$legacy_data"/*; do
-                [[ $path == "$legacy_data/upload-tmp" ]] || cp -a -- "$path" "$staged/"
-            done
-            chmod 0700 -- "$staged"
-            chown --reference="$legacy_data" -- "$staged"
-            if [[ -e $data ]]; then
-                [[ -d $data && $(stat -c '%u:%a' -- "$data") == "$uid:700" ]] &&
-                    diff -qr --no-dereference -- "$staged" "$data" ||
-                    fail "The destination already contains a different profile: $data"
-            else
-                mv -nT -- "$staged" "$data"
-                [[ ! -e $staged ]] || fail "The destination appeared during migration: $data"
-            fi
-            migrated=1
-            echo "Copied the saved profile. The original remains at $legacy_data."
+    if [[ -f $config/preferences ]]; then
+        read -r auto_update pre_array autostart < "$config/preferences" ||
+            fail "Invalid WebDAV preferences."
+        [[ $auto_update$pre_array$autostart =~ ^[01]{3}$ ]] || fail "Invalid WebDAV preferences."
+    else
+        if [[ -f $config/enabled ]]; then autostart=1; fi
+        if [[ -n $standalone_data ]]; then
+            storage_mode=Standalone
+            data=$standalone_data
+            upload_tmp=$(sed -n '2p' "$config/storage")
+            return
         fi
     fi
-    if [[ ! -f $config/storage && -e $data && $migrated == 0 ]]; then
-        fail "Use a new directory for the Sync WebDAV profile."
+    select_storage
+}
+
+select_storage() {
+    storage_mode=Array
+    data=$legacy_data
+    upload_tmp="$legacy_data/upload-tmp"
+    if (( pre_array )); then
+        storage_mode=Boot
+        data=$boot_data
+        upload_tmp=$ram_uploads
     fi
-    if [[ -e $upload_tmp ]]; then
-        [[ -d $upload_tmp && $(stat -c '%u:%a' -- "$upload_tmp") == "$(cat -- "$config/uid"):700" ]] ||
-            fail "The upload directory must belong to the service account and have mode 0700."
+}
+
+mount_boot_profile() (
+    mountpoint -q -- /boot || fail "The Unraid OS drive is unavailable."
+    [[ ! -L $boot_mount && ! -L $boot_image ]] || fail "Invalid boot profile path."
+    if mountpoint -q -- "$boot_mount"; then
+        local source
+        source=$(findmnt -nro SOURCE -M "$boot_mount") || fail "Could not inspect the boot profile mount."
+        [[ $(losetup -nO BACK-FILE -- "$source") == "$boot_image" ]] ||
+            fail "Unexpected filesystem mounted at $boot_mount."
+        chmod 0711 -- "$boot_mount"
+        return
     fi
-    mkdir -p -- "$config"
-    settings_tmp=$(mktemp "$config/storage.XXXXXX")
-    printf '%s\n' "$data" "$upload_tmp" > "$settings_tmp"
-    mv -fT -- "$settings_tmp" "$config/storage"
-    echo "Saved storage settings."
+    install -d -m 0700 -- "$boot_mount" "$config" || fail "Could not create the boot profile directories."
+    local staged=
+    trap '[[ -z $staged ]] || rm -f -- "$staged"' EXIT
+    if [[ ! -e $boot_image ]]; then
+        staged=$(mktemp "$config/profile.img.XXXXXX") || fail "Could not stage the boot profile image."
+        truncate -s 256M -- "$staged" || fail "Could not allocate the boot profile image."
+        mkfs.ext4 -q -F -m 0 -E nodiscard "$staged" || fail "Could not format the boot profile image."
+        mv -T -- "$staged" "$boot_image" || fail "Could not save the boot profile image."
+    fi
+    [[ -f $boot_image ]] || fail "Invalid boot profile image."
+    mount -t ext4 -o loop,nodev,nosuid,noatime -- "$boot_image" "$boot_mount" ||
+        fail "Could not mount the boot profile image."
+    # The service needs traversal to its private profile, but cannot write the mount root.
+    chmod 0711 -- "$boot_mount"
 )
 
-prepare() {
-    if [[ $data == "$legacy_data" ]]; then
-        [[ -f $config/uid ]] || fail "Run configure-storage before using Sync WebDAV."
-        appdata_available || fail "The legacy profile is on the array. Run configure-storage to migrate it."
-    else
-        require_storage
+require_storage() {
+    case $storage_mode in
+        Array) appdata_available || fail "Start the array to access WebDAV appdata." ;;
+        Boot) mount_boot_profile || fail "Could not mount the WebDAV profile on the Unraid OS drive." ;;
+        Standalone)
+            storage_path_available "$data" && storage_path_available "$upload_tmp" ||
+                fail "Mount the standalone profile and upload storage."
+            ;;
+    esac
+}
+
+write_preferences() (
+    local staged
+    mkdir -p -- "$config" || return 1
+    staged=$(mktemp "$config/preferences.XXXXXX") || return 1
+    trap 'rm -f -- "$staged"' EXIT
+    printf '%s %s %s\n' "$auto_update" "$pre_array" "$autostart" > "$staged" || return 1
+    mv -fT -- "$staged" "$config/preferences"
+)
+
+migrate_profile() (
+    local source=$1 staged= backup= path
+    [[ ! -L $source && ! -L $data ]] || fail "Refusing to migrate a symbolic link."
+    [[ -e $source ]] || return 0
+    [[ -d $source && -f $config/uid &&
+        $(stat -c '%u:%a' -- "$source") == "$(cat -- "$config/uid"):700" ]] ||
+        fail "The existing profile does not match the saved service account."
+    staged=$(mktemp -d "${data}.migration.XXXXXX") || fail "Could not stage the profile migration."
+    trap '[[ -z $staged ]] || rm -rf -- "$staged"' EXIT
+    shopt -s dotglob nullglob
+    for path in "$source"/*; do
+        [[ $path == "$source/upload-tmp" ]] || cp -a -- "$path" "$staged/" || fail "Could not copy $path."
+    done
+    chown --reference="$source" -- "$staged" || fail "Could not preserve profile ownership."
+    if [[ -e $data ]]; then
+        mountpoint -q -- "$data" && fail "Unmount $data before changing storage."
+        backup=$(mktemp -d "${data}.backup.XXXXXX") || fail "Could not prepare the destination backup."
+        mv -T -- "$data" "$backup/profile" || fail "Could not preserve the destination profile."
     fi
+    if ! mv -T -- "$staged" "$data"; then
+        if [[ -n $backup ]]; then mv -T -- "$backup/profile" "$data"; fi
+        fail "Could not activate the copied profile."
+    fi
+    staged=
+)
+
+# Isolate command failures so the settings operation can restore the old service.
+attempt() ( "$@" )
+
+save_preferences() {
+    [[ $# == 4 && $1$2$3$4 =~ ^[01]{4}$ ]] || fail "Invalid WebDAV settings."
+    local next_auto=$1 next_pre=$2 next_autostart=$3 confirmed=$4
+    local was_running=0 restart=0 old_data=$data old_upload=$upload_tmp
+    local old_mode=$storage_mode old_auto=$auto_update old_pre=$pre_array old_autostart=$autostart
+    local changed_storage=0
+    if [[ $next_pre != "$pre_array" || $storage_mode == Standalone ]]; then changed_storage=1; fi
+    if running; then
+        was_running=1
+        if (( changed_storage || next_auto != auto_update )); then
+            restart=1
+            (( confirmed )) || fail "Confirm the restart before applying these changes."
+        fi
+    fi
+    if (( changed_storage )); then
+        # A fresh setup can opt into boot mode before appdata ever exists.
+        if [[ -f $config/uid || -e $old_data || $old_mode == Standalone ]]; then require_storage; fi
+        ( pre_array=$next_pre; select_storage; require_storage )
+    fi
+    if (( restart )); then stop_service; fi
+    if (( changed_storage )); then rm -f -- "$boot_pending"; fi
+    auto_update=$next_auto pre_array=$next_pre autostart=$next_autostart
+    select_storage
+    if { (( ! changed_storage )) ||
+        { [[ $old_mode == Array && ! -f $config/uid && ! -e $old_data ]] || attempt migrate_profile "$old_data"; }; } &&
+        { (( ! restart )) || attempt start_service; } &&
+        attempt write_preferences; then
+        if (( ! autostart )); then rm -f -- "$boot_pending"; fi
+        if [[ $old_mode == Boot && $storage_mode == Array ]]; then
+            umount -- "$boot_mount" || echo "The inactive boot profile is still mounted."
+        fi
+        echo "Settings saved."
+        return
+    fi
+    if (( restart )); then attempt stop_service || true; fi
+    data=$old_data upload_tmp=$old_upload storage_mode=$old_mode
+    auto_update=$old_auto pre_array=$old_pre autostart=$old_autostart
+    if (( was_running && restart )); then
+        attempt start_service || fail "Settings were not saved and WebDAV could not restart. Check the service log."
+    fi
+    fail "Settings were not saved. Check the service log and storage availability."
+}
+
+prepare() {
+    require_storage
     [[ ! -L $data ]] || fail "The data directory must not be a symbolic link."
 
     local uid= saved_uid= uid_temp= group_entry gid members existing=0
@@ -191,10 +275,6 @@ prepare() {
     if [[ -e $data ]]; then
         if (( ! existing )); then
             [[ -n $saved_uid ]] || fail "Data directory exists without a saved service account UID: $data"
-            if getent passwd "$saved_uid" >/dev/null; then
-                fail "Saved Sync WebDAV UID $saved_uid is in use by another account. Preserve $data and resolve the UID conflict before reinstalling."
-            fi
-            # Recreate the saved identity when restoring an existing profile.
             uid=$saved_uid
         fi
         [[ -d $data && $(stat -c '%u:%a' -- "$data") == "$uid:700" ]] ||
@@ -202,9 +282,9 @@ prepare() {
     fi
 
     if ! getent group "$service_group" >/dev/null; then
-        groupadd -r "$service_group"
+        groupadd -r "$service_group" || fail "Could not create the WebDAV group."
     fi
-    group_entry=$(getent group "$service_group")
+    group_entry=$(getent group "$service_group") || fail "Could not read the WebDAV group."
     IFS=: read -r _ _ gid members <<< "$group_entry"
     [[ $gid =~ ^[1-9][0-9]*$ && ( -z $members || $members == "$service_user" ) ]] &&
         getent group | awk -F: -v gid="$gid" -v group="$service_group" '
@@ -218,16 +298,21 @@ prepare() {
 
     if (( ! existing )); then
         local uid_args=(-r)
+        uid=${uid:-$saved_uid}
         if [[ -n $uid ]]; then
+            if getent passwd "$uid" >/dev/null; then
+                fail "Saved Sync WebDAV UID $uid is in use by another account."
+            fi
             uid_args=(-u "$uid")
         fi
-        useradd "${uid_args[@]}" -M -g "$service_group" -d "$data" -s /bin/false "$service_user"
+        useradd "${uid_args[@]}" -M -g "$service_group" -d "$data" -s /bin/false "$service_user" ||
+            fail "Could not create the WebDAV account."
         uid=$(id -u "$service_user")
     elif [[ $(id -G "$service_user") != "$gid" ||
             $(getent passwd "$service_user") != *":$data:/bin/false" ]]; then
         # A running process keeps its old groups until it is restarted.
         stop_service
-        usermod -d "$data" -g "$service_group" -G '' "$service_user"
+        usermod -d "$data" -g "$service_group" -G '' "$service_user" || fail "Could not update the WebDAV account."
     fi
     [[ $(id -u "$service_user") == "$uid" && $(id -G "$service_user") == "$gid" ]] ||
         fail "The service account must use only the private $service_group group."
@@ -241,14 +326,15 @@ prepare() {
         fi
     fi
     if [[ ! -d $data ]]; then
-        install -d -m 0700 -o "$service_user" -g "$service_group" -- "$data"
+        install -d -m 0700 -o "$service_user" -g "$service_group" -- "$data" || fail "Could not create the WebDAV profile directory."
     elif [[ $(stat -c '%g' -- "$data") != "$gid" ]]; then
-        chgrp -h -- "$service_group" "$data"
+        chgrp -h -- "$service_group" "$data" || fail "Could not set the WebDAV profile group."
     fi
     if [[ $data == "$legacy_data" ]]; then
         (cd "$data" && as_service mkdir -p -- upload-tmp)
     elif [[ ! -e $upload_tmp ]]; then
-        install -d -m 0700 -o "$service_user" -g "$service_group" -- "$upload_tmp"
+        install -d -m 0700 -o "$service_user" -g "$service_group" -- "$upload_tmp" ||
+            fail "Could not create the upload staging directory."
     else
         [[ -d $upload_tmp && $(stat -c '%u:%a' -- "$upload_tmp") == "$uid:700" ]] ||
             fail "The upload directory must belong to $service_user and have mode 0700."
@@ -292,11 +378,14 @@ uninstall_vendor() {
 
     if [[ ! -e $data && ! -L $data ]] && ! getent passwd "$service_user" >/dev/null &&
         ! getent group "$service_group" >/dev/null && [[ ! -f $config/uid ]]; then
-        rm -f -- "$config/enabled" "$config/storage"
+        if [[ $storage_mode == Boot ]] && mountpoint -q -- "$boot_mount"; then
+            umount -- "$boot_mount"
+        fi
+        rm -f -- "$config/enabled" "$config/storage" "$config/preferences"
         return 0
     fi
 
-    if [[ $data != "$legacy_data" ]]; then
+    if [[ $storage_mode != Array ]]; then
         require_storage
     elif ! appdata_available; then
         if [[ -e $config/uid ]] || getent passwd "$service_user" >/dev/null ||
@@ -341,7 +430,11 @@ uninstall_vendor() {
     if getent group "$service_group" >/dev/null; then
         fail "The service group $service_group still exists."
     fi
-    rm -f -- "$config/enabled" "$config/uid" "$config/storage"
+    if [[ $storage_mode == Boot ]]; then
+        umount -- "$boot_mount"
+        rm -f -- "$boot_image"
+    fi
+    rm -f -- "$config/enabled" "$config/uid" "$config/storage" "$config/preferences"
 }
 
 install_vendor() (
@@ -390,7 +483,7 @@ install_vendor() (
     fi
 
     chmod 0755 "$staged"
-    if running; then
+    if (( ! auto_update )) && running; then
         stop_service
         restart=1
     fi
@@ -456,21 +549,59 @@ stop_service() {
     fail "Sync WebDAV did not stop. Check the log before retrying."
 }
 
-start_service() {
-    prepare
-    running && return 0
+configured_vendor() {
+    executable=$vendor
     [[ -x $vendor ]] || fail "Reinstall the plugin to restore the pinned Sync WebDAV binary."
+    if (( auto_update )); then
+        # The vendor manages updates in its documented per-user install path.
+        executable="$data/.sync-webdav/bin/sync-webdav"
+        as_service /bin/bash -c '
+            set -e
+            if [[ ! -x $2 ]]; then
+                install -d -m 0700 -- "${2%/*}"
+                temp=$(mktemp "${2%/*}/sync-webdav.XXXXXX")
+                trap "rm -f -- \"\$temp\"" EXIT
+                install -m 0700 -- "$1" "$temp"
+                mv -T -- "$temp" "$2"
+            fi
+        ' -- "$vendor" "$executable"
+    fi
+}
+
+show_settings() {
+    local state=Stopped version=Unavailable pid output
+    if running; then
+        state=Running
+        if (( auto_update )); then
+            pid=$(service_pids | head -n 1)
+            output=$(as_service timeout 3 "/proc/$pid/exe" --version 2>/dev/null) || output=
+            version=$(printf '%s\n' "$output" | sed -nE 's/^[^0-9]*([0-9]+\.[0-9]+\.[0-9]+).*$/\1/p' | head -n 1)
+            version=${version:-Unknown}
+        else
+            version=$vendor_version
+        fi
+    fi
+    printf '%s\n' "$auto_update" "$pre_array" "$autostart" "$state" "$version" "$storage_mode"
+}
+
+start_service() {
+    prepare || fail "Could not prepare the WebDAV profile and upload storage."
+    running && return 0
+    local executable updater=off
+    configured_vendor || fail "Could not prepare the WebDAV executable."
+    if (( auto_update )); then updater=on; fi
     load_config
     local args=(--port "$port" --allow-from "$allow" --upload-temp-dir "$upload_tmp")
     [[ -z $scope ]] || args+=(--mount "$scope")
-    [[ -z $(ss -H -ltn "sport = :$port") ]] || fail "Port $port is already in use."
-    # Keep executable updates under the plugin's version and checksum pins.
-    (cd "$data" && as_service "$vendor" update --auto off) ||
-        fail "Could not disable Sync WebDAV automatic updates."
+    local listener
+    listener=$(ss -H -ltn "sport = :$port") || fail "Could not check port $port."
+    [[ -z $listener ]] || fail "Port $port is already in use."
+    (cd "$data" && as_service "$executable" update --auto "$updater") ||
+        fail "Could not set Sync WebDAV automatic updates to $updater."
     # Each start replaces the previous session log. Keep it root-readable only.
     (cd "$data" && exec nohup runuser -u "$service_user" -- env -u XDG_DATA_HOME -u XDG_CACHE_HOME \
         -u XDG_STATE_HOME HOME="$data" XDG_CONFIG_HOME="$data/.config" TMPDIR="$upload_tmp" \
-        "$vendor" "${args[@]}") \
+        "$executable" "${args[@]}") \
         </dev/null >"$log" 2>&1 9>&- &
     local launcher=$! code
     for ((attempt = 0; attempt < 40; attempt++)); do
@@ -495,18 +626,9 @@ start_service() {
 case ${1:-help} in
     help|-h|--help) usage; exit 0 ;;
     status)
-        load_storage || true
+        load_preferences
         if running; then echo "Running"; else echo "Stopped"; fi
-        autostart=Boot
-        if [[ ! -f $config/storage ]]; then
-            autostart=Array
-            echo "Storage setup required for pre-array startup."
-        fi
-        if [[ -f $config/enabled ]]; then
-            echo "$autostart autostart enabled"
-        else
-            echo "$autostart autostart disabled"
-        fi
+        if (( autostart )); then echo "WebDAV autostart enabled"; else echo "WebDAV autostart disabled"; fi
         exit 0 ;;
     logs)
         if [[ -f $boot_log ]]; then tail -n 60 -- "$boot_log"; fi
@@ -518,7 +640,7 @@ esac
 
 exec 9>/var/run/sync-webdav-unraid.lock
 flock -w 5 9 || fail "Another Sync WebDAV operation is in progress."
-load_storage || true
+load_preferences
 
 case $1 in
     install)
@@ -541,9 +663,9 @@ case $1 in
             reset-password) command_args=(credentials --reset --headless) ;;
             logout) command_args=(logout) ;;
         esac
-        [[ -x $vendor ]] || fail "Reinstall the plugin to restore the pinned Sync WebDAV binary."
+        configured_vendor
         cd "$data"
-        as_service "$vendor" "${command_args[@]}"
+        as_service "$executable" "${command_args[@]}"
         ;;
     configure)
         [[ $# == 4 ]] || fail "Usage: sync-webdav-unraid configure PORT ALLOW SCOPE"
@@ -555,30 +677,42 @@ case $1 in
         printf '%s\n' "$port" "$allow" "$scope" > "$settings_tmp"
         mv -f -- "$settings_tmp" "$config/settings"
         ;;
-    configure-storage) configure_storage "${@:2}" ;;
+    show-settings) show_settings ;;
+    save-settings) save_preferences "${@:2}" ;;
     start) start_service ;;
     stop) rm -f -- "$boot_pending"; stop_service ;;
     enable)
         start_service
-        mkdir -p -- "$config"
-        touch -- "$config/enabled"
+        if [[ $storage_mode == Standalone ]]; then
+            touch -- "$config/enabled"
+        else
+            autostart=1
+            write_preferences
+        fi
         ;;
     disable)
-        rm -f -- "$config/enabled" "$boot_pending"
+        rm -f -- "$boot_pending"
+        if [[ $storage_mode == Standalone ]]; then
+            rm -f -- "$config/enabled"
+        else
+            autostart=0
+            write_preferences
+        fi
         stop_service
         ;;
     boot)
-        if [[ -f $config/enabled && -f $config/storage ]]; then
+        if (( autostart )) && [[ $storage_mode != Array ]]; then
             touch -- "$boot_pending"
             nohup "$0" boot-wait </dev/null >"$boot_log" 2>&1 9>&- &
         fi
         ;;
     boot-wait)
-        # Release the command lock while waiting for independently mounted storage.
         exec 9>&-
         for ((attempt = 0; attempt < 60; attempt++)); do
             [[ -f $boot_pending ]] || exit 0
-            if storage_available; then
+            if { [[ $storage_mode == Boot ]] && mountpoint -q -- /boot; } ||
+                { [[ $storage_mode == Standalone ]] && storage_path_available "$data" &&
+                    storage_path_available "$upload_tmp"; }; then
                 exec "$0" boot-start
             fi
             sleep 2
@@ -586,17 +720,16 @@ case $1 in
         echo "WebDAV did not start. Check storage mounts and the service log." >&2
         ;;
     boot-start)
-        if [[ -f $boot_pending && -f $config/enabled && -f $config/storage ]]; then
+        if [[ -f $boot_pending && $storage_mode != Array ]] && (( autostart )); then
             rm -f -- "$boot_pending"
             start_service
         fi
         ;;
     array-start)
-        # Existing installations retain array startup until storage is migrated.
-        if [[ ! -f $config/storage && -f $config/enabled ]]; then start_service; fi
+        if [[ $storage_mode == Array ]] && (( autostart )); then start_service; fi
         ;;
     array-stop)
-        if [[ ! -f $config/storage ]]; then stop_service; fi
+        if [[ $storage_mode == Array ]]; then stop_service; fi
         ;;
     *) usage >&2; exit 1 ;;
 esac
