@@ -94,19 +94,21 @@ $syncWebDavVars = @parse_ini_file('/var/local/emhttp/var.ini', false) ?: [];
   }
 
   function updateControls() {
-    keys.forEach(key => { form.elements[key].disabled = busy || !saved; });
-    uploadPath.disabled = busy || !saved;
+    const blocked = busy || !saved || saved.status === 'Busy';
+    keys.forEach(key => { form.elements[key].disabled = blocked; });
+    uploadPath.disabled = blocked;
     limitRow.hidden = !saved || !form.elements.preArray.checked || !!uploadOverride();
-    limit.disabled = busy || limitRow.hidden;
-    form.querySelectorAll('button').forEach(button => { button.disabled = busy || !hasEdits(); });
-    service.hidden = !saved;
-    service.disabled = busy || !saved;
+    limit.disabled = blocked || limitRow.hidden;
+    form.querySelectorAll('button').forEach(button => { button.disabled = blocked || !hasEdits(); });
+    service.hidden = !saved || saved.status === 'Busy';
+    service.disabled = blocked;
     if (saved) service.textContent = saved.status === 'Running' ? 'Stop WebDAV' : 'Start WebDAV';
   }
 
   function showState(state, restoreChecks) {
     saved = state;
-    document.getElementById('sync-webdav-status').textContent = state.status;
+    document.getElementById('sync-webdav-status').textContent =
+      state.status === 'Busy' ? 'Operation in progress…' : state.status;
     document.getElementById('sync-webdav-version').textContent = state.version;
     document.getElementById('sync-webdav-storage').textContent = storageLabels[state.storage] || 'Unknown';
     if (restoreChecks) {
@@ -159,6 +161,9 @@ $syncWebDavVars = @parse_ini_file('/var/local/emhttp/var.ini', false) ?: [];
     } finally {
       busy = false;
       updateControls();
+      if (saved?.status === 'Busy') {
+        window.setTimeout(() => apply('status', {}, ''), 1000);
+      }
     }
   }
 

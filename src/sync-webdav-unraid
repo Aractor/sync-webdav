@@ -24,6 +24,8 @@ storage_mode=Array
 log=/var/log/sync-webdav-unraid.log
 boot_log=/var/log/sync-webdav-unraid-boot.log
 boot_pending=/var/run/sync-webdav-unraid.boot
+operation_lock=/var/run/sync-webdav-unraid.lock
+boot_retry=75
 vendor_uninstaller="$config/vendor-install.sh"
 vendor_uninstaller_sha256=4ef1acee79f642e01f671458425ac434cb360a65e39cdae454f67cda47944be3
 
@@ -109,6 +111,12 @@ storage_path_available() {
     done
 }
 
+upload_mount_available() {
+    local target
+    target=$(findmnt -nro TARGET -T "$1") || return 1
+    [[ -n $target && $target != / ]]
+}
+
 validate_upload_path() {
     local path=$1 target uid
     [[ -z $path ]] && return 0
@@ -138,9 +146,10 @@ load_preferences() {
         IFS= read -r standalone_data < "$config/storage" || fail "Invalid previous storage settings."
     fi
     if [[ -f $config/preferences ]]; then
-        read -r auto_update pre_array autostart upload_limit < "$config/preferences" ||
-            fail "Invalid WebDAV preferences."
-        custom_upload=$(sed -n '2p' "$config/preferences")
+        {
+            read -r auto_update pre_array autostart upload_limit || fail "Invalid WebDAV preferences."
+            IFS= read -r custom_upload || true
+        } < "$config/preferences"
         upload_limit=${upload_limit:-256}
         [[ $auto_update$pre_array$autostart =~ ^[01]{3}$ ]] &&
             valid_upload_limit "$upload_limit" || fail "Invalid WebDAV preferences."
@@ -695,10 +704,20 @@ configured_vendor() {
 
 show_settings() {
     local state=Stopped version=Unavailable pid output
-    if running; then
+    # Saved preferences are replaced atomically. A busy lock only changes the
+    # reported service state, so status can still return the saved settings.
+    if [[ -e $operation_lock ]]; then
+        exec 9<"$operation_lock"
+        if ! flock -sn 9; then state=Busy; fi
+        load_preferences
+        exec 9>&-
+    else
+        load_preferences
+    fi
+    if [[ $state != Busy ]] && pid=$(service_pids) && [[ -n $pid ]]; then
         state=Running
         if (( auto_update )); then
-            pid=$(service_pids | head -n 1)
+            pid=${pid%%$'\n'*}
             output=$(as_service timeout 3 "/proc/$pid/exe" --version 2>/dev/null) || output=
             version=$(printf '%s\n' "$output" | sed -nE 's/^[^0-9]*([0-9]+\.[0-9]+\.[0-9]+).*$/\1/p' | head -n 1)
             version=${version:-Unknown}
@@ -728,9 +747,8 @@ start_service() {
         -u XDG_STATE_HOME HOME="$data" XDG_CONFIG_HOME="$data/.config" TMPDIR="$upload_tmp" \
         "$executable" "${args[@]}") \
         </dev/null >"$log" 2>&1 9>&- &
-    local launcher=$! code
-    for ((attempt = 0; attempt < 40; attempt++)); do
-        kill -0 "$launcher" 2>/dev/null || break
+    local launcher=$! code deadline=$((SECONDS + 10))
+    while (( SECONDS < deadline )) && kill -0 "$launcher" 2>/dev/null; do
         # Authentication and method handling can vary by vendor release.
         # The authenticated PROPFIND check is separate from listener readiness.
         if code=$(curl --noproxy '*' -sS --max-time 1 -o /dev/null \
@@ -741,15 +759,64 @@ start_service() {
         fi
         sleep 0.25
     done
+    local reason="Sync WebDAV exited before becoming ready"
     if kill -0 "$launcher" 2>/dev/null; then
+        reason="Sync WebDAV did not respond on port $port before the startup deadline"
         kill -TERM "$launcher" 2>/dev/null || true
     fi
     stop_service
-    fail "Sync WebDAV did not become ready. Run sync-webdav-unraid logs for details."
+    fail "$reason. Run sync-webdav-unraid logs for details."
+}
+
+boot_storage_ready() {
+    case $storage_mode in
+        Boot)
+            if ! mountpoint -q -- /boot; then
+                echo "Waiting for the Unraid OS drive at /boot."
+                return 1
+            fi
+            if [[ -n $custom_upload ]] && ! upload_mount_available "$upload_tmp"; then
+                printf 'Waiting for upload storage at %s.\n' "$upload_tmp"
+                return 1
+            fi
+            ;;
+        Standalone)
+            if ! storage_path_available "$data"; then
+                printf 'Waiting for standalone profile storage at %s.\n' "$data"
+                return 1
+            fi
+            if ! storage_path_available "$upload_tmp"; then
+                printf 'Waiting for standalone upload storage at %s.\n' "$upload_tmp"
+                return 1
+            fi
+            ;;
+    esac
+}
+
+wait_for_boot_storage() {
+    local attempt output previous= result
+    for ((attempt = 0; attempt < 60; attempt++)); do
+        [[ -f $boot_pending ]] || return 0
+        if output=$("$0" boot-start 2>&1); then
+            [[ -z $output ]] || printf '%s\n' "$output"
+            return 0
+        else
+            result=$?
+        fi
+        if [[ $output != "$previous" ]]; then
+            printf '%s\n' "$output"
+            previous=$output
+        fi
+        if (( result != boot_retry )); then return "$result"; fi
+        sleep 2
+    done
+    fail "WebDAV did not start within the boot wait period. See the last wait reason above."
 }
 
 case ${1:-help} in
     help|-h|--help) usage; exit 0 ;;
+    show-settings) show_settings; exit 0 ;;
+    boot-wait) wait_for_boot_storage; exit 0 ;;
     status)
         load_preferences
         if running; then echo "Running"; else echo "Stopped"; fi
@@ -763,8 +830,15 @@ case ${1:-help} in
         ;;
 esac
 
-exec 9>/var/run/sync-webdav-unraid.lock
-flock -w 5 9 || fail "Another Sync WebDAV operation is in progress."
+exec 9>"$operation_lock"
+if [[ $1 == boot-start ]]; then
+    if ! flock -n 9; then
+        echo "Waiting for the current Sync WebDAV operation to finish."
+        exit "$boot_retry"
+    fi
+else
+    flock -w 5 9 || fail "Another Sync WebDAV operation is in progress."
+fi
 load_preferences
 
 case $1 in
@@ -802,7 +876,6 @@ case $1 in
         printf '%s\n' "$port" "$allow" "$scope" > "$settings_tmp"
         mv -f -- "$settings_tmp" "$config/settings"
         ;;
-    show-settings) show_settings ;;
     save-settings) save_preferences "${@:2}" ;;
     start) start_service ;;
     stop) rm -f -- "$boot_pending"; stop_service ;;
@@ -831,21 +904,9 @@ case $1 in
             nohup "$0" boot-wait </dev/null >"$boot_log" 2>&1 9>&- &
         fi
         ;;
-    boot-wait)
-        exec 9>&-
-        for ((attempt = 0; attempt < 60; attempt++)); do
-            [[ -f $boot_pending ]] || exit 0
-            if { [[ $storage_mode == Boot ]] && mountpoint -q -- /boot; } ||
-                { [[ $storage_mode == Standalone ]] && storage_path_available "$data" &&
-                    storage_path_available "$upload_tmp"; }; then
-                exec "$0" boot-start
-            fi
-            sleep 2
-        done
-        echo "WebDAV did not start. Check storage mounts and the service log." >&2
-        ;;
     boot-start)
         if [[ -f $boot_pending && $storage_mode != Array ]] && (( autostart )); then
+            boot_storage_ready || exit "$boot_retry"
             rm -f -- "$boot_pending"
             start_service
         fi
