@@ -706,7 +706,7 @@ show_settings() {
             version=$vendor_version
         fi
     fi
-    printf '%s\n' "$auto_update" "$pre_array" "$autostart" "$state" "$version" "$storage_mode" "$upload_limit" "$custom_upload" end
+    printf '%s\n' "$auto_update" "$pre_array" "$autostart" "$state" "$version" "$storage_mode" "$upload_limit" "$custom_upload" "$upload_tmp" end
 }
 
 start_service() {

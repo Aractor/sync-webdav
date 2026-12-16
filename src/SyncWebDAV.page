@@ -83,16 +83,20 @@ $syncWebDavVars = @parse_ini_file('/var/local/emhttp/var.ini', false, INI_SCANNE
   let saved;
   let busy = false;
 
+  function uploadOverride(state = saved) {
+    return !state.uploadPath && uploadPath.value === state.activeUploadPath ? '' : uploadPath.value;
+  }
+
   function hasEdits() {
     return saved && (keys.some(key => form.elements[key].checked !== saved[key]) ||
-      uploadPath.value !== saved.uploadPath ||
-      (form.elements.preArray.checked && !uploadPath.value && limit.value !== saved.uploadLimit));
+      uploadOverride() !== saved.uploadPath ||
+      (form.elements.preArray.checked && !uploadOverride() && limit.value !== saved.uploadLimit));
   }
 
   function updateControls() {
     keys.forEach(key => { form.elements[key].disabled = busy || !saved; });
     uploadPath.disabled = busy || !saved;
-    limitRow.hidden = !saved || !form.elements.preArray.checked || !!uploadPath.value;
+    limitRow.hidden = !saved || !form.elements.preArray.checked || !!uploadOverride();
     limit.disabled = busy || limitRow.hidden;
     form.querySelectorAll('button').forEach(button => { button.disabled = busy || !hasEdits(); });
     service.hidden = !saved;
@@ -108,13 +112,15 @@ $syncWebDavVars = @parse_ini_file('/var/local/emhttp/var.ini', false, INI_SCANNE
     if (restoreChecks) {
       keys.forEach(key => { form.elements[key].checked = state[key]; });
       limit.value = state.uploadLimit;
-      uploadPath.value = state.uploadPath;
+      uploadPath.value = state.activeUploadPath;
     }
   }
 
   async function request(action, values = {}) {
-    const body = new URLSearchParams({action, csrf_token: form.elements.csrf_token.value, ...values});
-    const response = await fetch('/plugins/sync-webdav-unraid/settings.php', {method: 'POST', body});
+    const token = form.elements.csrf_token.value;
+    const body = new URLSearchParams({action, csrf_token: token, syncWebDavToken: token, ...values});
+    const response = await fetch('/plugins/sync-webdav-unraid/settings.php',
+      action === 'status' ? {cache: 'no-store'} : {method: 'POST', body});
     const result = await response.json();
     if (!response.ok) throw new Error(result.error || 'The WebDAV action failed.');
     return result;
@@ -153,7 +159,7 @@ $syncWebDavVars = @parse_ini_file('/var/local/emhttp/var.ini', false, INI_SCANNE
     if (busy || !saved) return;
     keys.forEach(key => { form.elements[key].checked = saved[key]; });
     limit.value = saved.uploadLimit;
-    uploadPath.value = saved.uploadPath;
+    uploadPath.value = saved.activeUploadPath;
     message.textContent = '';
     updateControls();
   });
@@ -162,13 +168,13 @@ $syncWebDavVars = @parse_ini_file('/var/local/emhttp/var.ini', false, INI_SCANNE
     if (busy || !hasEdits()) return;
     const restart = saved.status === 'Running' &&
       (saved.storage === 'Standalone' || ['updates', 'preArray'].some(key => form.elements[key].checked !== saved[key]) ||
-        uploadPath.value !== saved.uploadPath ||
-        (saved.preArray && !uploadPath.value && limit.value !== saved.uploadLimit));
+        uploadOverride() !== saved.uploadPath ||
+        (saved.preArray && !uploadOverride() && limit.value !== saved.uploadLimit));
     if (restart && !window.confirm('Saving these settings will restart WebDAV. Any active transfers will be interrupted. Continue?')) return;
     const values = Object.fromEntries(keys.map(key => [key, form.elements[key].checked ? '1' : '0']));
     values.confirmed = restart ? '1' : '0';
     values.uploadLimit = limitRow.hidden ? saved.uploadLimit : limit.value;
-    values.uploadPath = uploadPath.value;
+    values.uploadPath = uploadOverride();
     apply('save', values, 'Settings saved.');
   });
   service.addEventListener('click', () => {

@@ -9,19 +9,23 @@ function respond(int $status, array $body): void
     exit;
 }
 
-if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
-    respond(405, ['error' => 'Use POST to query or change WebDAV settings.']);
-}
-
-$vars = @parse_ini_file('/var/local/emhttp/var.ini', false, INI_SCANNER_RAW) ?: [];
-$expectedToken = $vars['csrf_token'] ?? '';
-$token = $_POST['csrf_token'] ?? null;
-if ($expectedToken === '' || !is_string($token) || !hash_equals($expectedToken, $token)) {
-    respond(403, ['error' => 'The Unraid session token expired. Reload the Settings page.']);
+$method = $_SERVER['REQUEST_METHOD'];
+if ($method === 'GET') {
+    $action = 'status';
+} elseif ($method === 'POST') {
+    $vars = @parse_ini_file('/var/local/emhttp/var.ini', false, INI_SCANNER_RAW) ?: [];
+    $expectedToken = $vars['csrf_token'] ?? '';
+    $token = $_POST['syncWebDavToken'] ?? $_POST['csrf_token'] ?? null;
+    if ($expectedToken === '' || !is_string($token) || !hash_equals($expectedToken, $token)) {
+        respond(403, ['error' => 'The Unraid session token expired. Reload the Settings page.']);
+    }
+    $action = $_POST['action'] ?? '';
+} else {
+    respond(405, ['error' => 'Use GET for status or POST to change WebDAV settings.']);
 }
 
 $command = '/usr/local/sbin/sync-webdav-unraid ';
-switch ($_POST['action'] ?? '') {
+switch ($action) {
     case 'status':
         $operation = 'show-settings';
         break;
@@ -62,10 +66,10 @@ if ($operation !== 'show-settings') {
 }
 
 exec($command . 'show-settings 2>&1', $state, $exitCode);
-if ($exitCode !== 0 || count($state) !== 9 || $state[8] !== 'end') {
+if ($exitCode !== 0 || count($state) !== 10 || $state[9] !== 'end') {
     respond(503, ['error' => 'Could not read the current WebDAV service status.']);
 }
-[$updates, $preArray, $autostart, $status, $version, $storage, $uploadLimit, $uploadPath] = $state;
+[$updates, $preArray, $autostart, $status, $version, $storage, $uploadLimit, $uploadPath, $activeUploadPath] = $state;
 respond(200, [
     'updates' => $updates === '1',
     'preArray' => $preArray === '1',
@@ -75,5 +79,6 @@ respond(200, [
     'storage' => $storage,
     'uploadLimit' => $uploadLimit,
     'uploadPath' => $uploadPath,
+    'activeUploadPath' => $activeUploadPath,
     'message' => isset($output) && ($_POST['action'] ?? '') === 'save' ? implode("\n", $output) : '',
 ]);

@@ -29,11 +29,13 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 -->
 <PLUGIN name="sync-webdav-unraid" author="Aractor" icon="sync-webdav.png"
-        version="2026.12.16" min="7.0.0" launch="Settings/SyncWebDAV"
+        version="2026.12.16a" min="7.0.0" launch="Settings/SyncWebDAV"
         pluginURL="https://github.com/Aractor/sync-webdav/releases/latest/download/sync-webdav-unraid.plg">
 
 <!-- Show release notes in Unraid's plugin manager. -->
 <CHANGES>
+###2026.12.16a
+- Display the effective upload path and load settings through a read-only status request.
 ###2026.12.16
 - Allow a custom temporary upload folder in Settings.
 ###2026.12.05
@@ -69,7 +71,7 @@ SOFTWARE.
 
 <!-- Install the command for sign-in, configuration, and service control. -->
 <FILE Name="/usr/local/emhttp/plugins/sync-webdav-unraid/scripts/sync-webdav-unraid" Mode="0755">
-<SHA256>488873591a039df7cd9358bd4a01543191de5efb35d5d903bf05eaac3234387d</SHA256>
+<SHA256>e26278e20d7cb887462774c9b5afbf3b30b7f2d2a3adffb7c65a7efdf40a7b99</SHA256>
 <INLINE>#!/bin/bash
 set -euo pipefail
 umask 077
@@ -778,7 +780,7 @@ show_settings() {
             version=$vendor_version
         fi
     fi
-    printf '%s\n' "$auto_update" "$pre_array" "$autostart" "$state" "$version" "$storage_mode" "$upload_limit" "$custom_upload" end
+    printf '%s\n' "$auto_update" "$pre_array" "$autostart" "$state" "$version" "$storage_mode" "$upload_limit" "$custom_upload" "$upload_tmp" end
 }
 
 start_service() {
@@ -935,7 +937,7 @@ esac
 
 <!-- Add the Settings page with status and setup instructions. -->
 <FILE Name="/usr/local/emhttp/plugins/sync-webdav-unraid/SyncWebDAV.page" Mode="0644">
-<SHA256>fecaa764eae7698878733f250b3e1312ddb315b01eaf2f7a0c6b0834c6244154</SHA256>
+<SHA256>c82bf3255afd93ee2a32ad4406e99584f3717784e92594aa7d420dc11216b4b2</SHA256>
 <INLINE>Menu="NetworkSettings"
 Title="Sync.com WebDAV"
 Icon="cloud"
@@ -1021,16 +1023,20 @@ $syncWebDavVars = @parse_ini_file('/var/local/emhttp/var.ini', false, INI_SCANNE
   let saved;
   let busy = false;
 
+  function uploadOverride(state = saved) {
+    return !state.uploadPath &amp;&amp; uploadPath.value === state.activeUploadPath ? '' : uploadPath.value;
+  }
+
   function hasEdits() {
     return saved &amp;&amp; (keys.some(key =&gt; form.elements[key].checked !== saved[key]) ||
-      uploadPath.value !== saved.uploadPath ||
-      (form.elements.preArray.checked &amp;&amp; !uploadPath.value &amp;&amp; limit.value !== saved.uploadLimit));
+      uploadOverride() !== saved.uploadPath ||
+      (form.elements.preArray.checked &amp;&amp; !uploadOverride() &amp;&amp; limit.value !== saved.uploadLimit));
   }
 
   function updateControls() {
     keys.forEach(key =&gt; { form.elements[key].disabled = busy || !saved; });
     uploadPath.disabled = busy || !saved;
-    limitRow.hidden = !saved || !form.elements.preArray.checked || !!uploadPath.value;
+    limitRow.hidden = !saved || !form.elements.preArray.checked || !!uploadOverride();
     limit.disabled = busy || limitRow.hidden;
     form.querySelectorAll('button').forEach(button =&gt; { button.disabled = busy || !hasEdits(); });
     service.hidden = !saved;
@@ -1046,13 +1052,15 @@ $syncWebDavVars = @parse_ini_file('/var/local/emhttp/var.ini', false, INI_SCANNE
     if (restoreChecks) {
       keys.forEach(key =&gt; { form.elements[key].checked = state[key]; });
       limit.value = state.uploadLimit;
-      uploadPath.value = state.uploadPath;
+      uploadPath.value = state.activeUploadPath;
     }
   }
 
   async function request(action, values = {}) {
-    const body = new URLSearchParams({action, csrf_token: form.elements.csrf_token.value, ...values});
-    const response = await fetch('/plugins/sync-webdav-unraid/settings.php', {method: 'POST', body});
+    const token = form.elements.csrf_token.value;
+    const body = new URLSearchParams({action, csrf_token: token, syncWebDavToken: token, ...values});
+    const response = await fetch('/plugins/sync-webdav-unraid/settings.php',
+      action === 'status' ? {cache: 'no-store'} : {method: 'POST', body});
     const result = await response.json();
     if (!response.ok) throw new Error(result.error || 'The WebDAV action failed.');
     return result;
@@ -1091,7 +1099,7 @@ $syncWebDavVars = @parse_ini_file('/var/local/emhttp/var.ini', false, INI_SCANNE
     if (busy || !saved) return;
     keys.forEach(key =&gt; { form.elements[key].checked = saved[key]; });
     limit.value = saved.uploadLimit;
-    uploadPath.value = saved.uploadPath;
+    uploadPath.value = saved.activeUploadPath;
     message.textContent = '';
     updateControls();
   });
@@ -1100,13 +1108,13 @@ $syncWebDavVars = @parse_ini_file('/var/local/emhttp/var.ini', false, INI_SCANNE
     if (busy || !hasEdits()) return;
     const restart = saved.status === 'Running' &amp;&amp;
       (saved.storage === 'Standalone' || ['updates', 'preArray'].some(key =&gt; form.elements[key].checked !== saved[key]) ||
-        uploadPath.value !== saved.uploadPath ||
-        (saved.preArray &amp;&amp; !uploadPath.value &amp;&amp; limit.value !== saved.uploadLimit));
+        uploadOverride() !== saved.uploadPath ||
+        (saved.preArray &amp;&amp; !uploadOverride() &amp;&amp; limit.value !== saved.uploadLimit));
     if (restart &amp;&amp; !window.confirm('Saving these settings will restart WebDAV. Any active transfers will be interrupted. Continue?')) return;
     const values = Object.fromEntries(keys.map(key =&gt; [key, form.elements[key].checked ? '1' : '0']));
     values.confirmed = restart ? '1' : '0';
     values.uploadLimit = limitRow.hidden ? saved.uploadLimit : limit.value;
-    values.uploadPath = uploadPath.value;
+    values.uploadPath = uploadOverride();
     apply('save', values, 'Settings saved.');
   });
   service.addEventListener('click', () =&gt; {
@@ -1122,7 +1130,7 @@ $syncWebDavVars = @parse_ini_file('/var/local/emhttp/var.ini', false, INI_SCANNE
 </INLINE>
 </FILE>
 <FILE Name="/usr/local/emhttp/plugins/sync-webdav-unraid/settings.php" Mode="0644">
-<SHA256>99217a06118784f0cdcab8b316e319b8aa9a7ed3e66c21180dc2d21b0eb258d3</SHA256>
+<SHA256>b596e91aae8b892fe35934b881ffa6a74fae277e8058911ebdc9f943320724e9</SHA256>
 <INLINE>&lt;?php
 header('Content-Type: application/json; charset=utf-8');
 header('Cache-Control: no-store');
@@ -1134,19 +1142,23 @@ function respond(int $status, array $body): void
     exit;
 }
 
-if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
-    respond(405, ['error' =&gt; 'Use POST to query or change WebDAV settings.']);
-}
-
-$vars = @parse_ini_file('/var/local/emhttp/var.ini', false, INI_SCANNER_RAW) ?: [];
-$expectedToken = $vars['csrf_token'] ?? '';
-$token = $_POST['csrf_token'] ?? null;
-if ($expectedToken === '' || !is_string($token) || !hash_equals($expectedToken, $token)) {
-    respond(403, ['error' =&gt; 'The Unraid session token expired. Reload the Settings page.']);
+$method = $_SERVER['REQUEST_METHOD'];
+if ($method === 'GET') {
+    $action = 'status';
+} elseif ($method === 'POST') {
+    $vars = @parse_ini_file('/var/local/emhttp/var.ini', false, INI_SCANNER_RAW) ?: [];
+    $expectedToken = $vars['csrf_token'] ?? '';
+    $token = $_POST['syncWebDavToken'] ?? $_POST['csrf_token'] ?? null;
+    if ($expectedToken === '' || !is_string($token) || !hash_equals($expectedToken, $token)) {
+        respond(403, ['error' =&gt; 'The Unraid session token expired. Reload the Settings page.']);
+    }
+    $action = $_POST['action'] ?? '';
+} else {
+    respond(405, ['error' =&gt; 'Use GET for status or POST to change WebDAV settings.']);
 }
 
 $command = '/usr/local/sbin/sync-webdav-unraid ';
-switch ($_POST['action'] ?? '') {
+switch ($action) {
     case 'status':
         $operation = 'show-settings';
         break;
@@ -1187,10 +1199,10 @@ if ($operation !== 'show-settings') {
 }
 
 exec($command . 'show-settings 2&gt;&amp;1', $state, $exitCode);
-if ($exitCode !== 0 || count($state) !== 9 || $state[8] !== 'end') {
+if ($exitCode !== 0 || count($state) !== 10 || $state[9] !== 'end') {
     respond(503, ['error' =&gt; 'Could not read the current WebDAV service status.']);
 }
-[$updates, $preArray, $autostart, $status, $version, $storage, $uploadLimit, $uploadPath] = $state;
+[$updates, $preArray, $autostart, $status, $version, $storage, $uploadLimit, $uploadPath, $activeUploadPath] = $state;
 respond(200, [
     'updates' =&gt; $updates === '1',
     'preArray' =&gt; $preArray === '1',
@@ -1200,6 +1212,7 @@ respond(200, [
     'storage' =&gt; $storage,
     'uploadLimit' =&gt; $uploadLimit,
     'uploadPath' =&gt; $uploadPath,
+    'activeUploadPath' =&gt; $activeUploadPath,
     'message' =&gt; isset($output) &amp;&amp; ($_POST['action'] ?? '') === 'save' ? implode("\n", $output) : '',
 ]);
 </INLINE>
