@@ -25,6 +25,8 @@ log=/var/log/sync-webdav-unraid.log
 boot_log=/var/log/sync-webdav-unraid-boot.log
 boot_pending=/var/run/sync-webdav-unraid.boot
 operation_lock=/var/run/sync-webdav-unraid.lock
+version_cache=/var/run/sync-webdav-unraid.version
+ready_state=/var/run/sync-webdav-unraid.ready
 boot_retry=75
 vendor_uninstaller="$config/vendor-install.sh"
 vendor_uninstaller_sha256=4ef1acee79f642e01f671458425ac434cb360a65e39cdae454f67cda47944be3
@@ -78,6 +80,26 @@ service_pids() {
 running() {
     [[ -n $(service_pids) ]]
 }
+
+process_identity() {
+    local pid=$1 info executable
+    local -a fields
+    [[ $pid =~ ^[0-9]+$ ]] || return 1
+    IFS= read -r info < "/proc/$pid/stat" || return 1
+    # Skip the command name, which can contain spaces and parentheses.
+    read -ra fields <<< "${info##*) }"
+    [[ ${fields[19]:-} =~ ^[0-9]+$ ]] || return 1
+    executable=$(stat -Lc '%d:%i' -- "/proc/$pid/exe") || return 1
+    printf '%s:%s:%s\n' "$pid" "${fields[19]}" "$executable"
+}
+
+write_runtime_state() (
+    local path=$1 staged
+    shift
+    staged=$(mktemp "$path.XXXXXX") || return 1
+    trap 'rm -f -- "$staged"' EXIT
+    printf '%s\n' "$@" > "$staged" && mv -fT -- "$staged" "$path"
+)
 
 as_service() {
     runuser -u "$service_user" -- env -u XDG_DATA_HOME -u XDG_CACHE_HOME -u XDG_STATE_HOME \
@@ -672,6 +694,7 @@ validate_config() {
 
 stop_service() {
     local pid
+    rm -f -- "$ready_state" || true
     while IFS= read -r pid; do
         [[ -n $pid ]] || return 0
         kill -TERM "$pid" 2>/dev/null || true
@@ -702,8 +725,26 @@ configured_vendor() {
     fi
 }
 
+running_version() {
+    local pid=$1 identity cache_identity version output
+    identity=$(process_identity "$pid" 2>/dev/null) || return 1
+    if [[ -f $version_cache ]] &&
+        read -r cache_identity version < "$version_cache" &&
+        [[ $cache_identity == "$identity" && $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        printf '%s\n' "$version"
+        return
+    fi
+
+    output=$(as_service timeout 3 "/proc/$pid/exe" --version 2>/dev/null) || return 1
+    version=$(sed -nE 's/^[^0-9]*([0-9]+\.[0-9]+\.[0-9]+).*$/\1/p' <<< "$output")
+    version=${version%%$'\n'*}
+    [[ -n $version && $(process_identity "$pid" 2>/dev/null) == "$identity" ]] || return 1
+    write_runtime_state "$version_cache" "$identity $version" 2>/dev/null || true
+    printf '%s\n' "$version"
+}
+
 show_settings() {
-    local state=Stopped version=Unavailable pid output
+    local state=Stopped version=Unavailable pid
     # Saved preferences are replaced atomically. A busy lock only changes the
     # reported service state, so status can still return the saved settings.
     if [[ -e $operation_lock ]]; then
@@ -718,9 +759,7 @@ show_settings() {
         state=Running
         if (( auto_update )); then
             pid=${pid%%$'\n'*}
-            output=$(as_service timeout 3 "/proc/$pid/exe" --version 2>/dev/null) || output=
-            version=$(printf '%s\n' "$output" | sed -nE 's/^[^0-9]*([0-9]+\.[0-9]+\.[0-9]+).*$/\1/p' | head -n 1)
-            version=${version:-Unknown}
+            version=$(running_version "$pid") || version=Unknown
         else
             version=$vendor_version
         fi
@@ -728,7 +767,48 @@ show_settings() {
     printf '%s\n' "$auto_update" "$pre_array" "$autostart" "$state" "$version" "$storage_mode" "$upload_limit" "$custom_upload" "$upload_tmp" end
 }
 
+webdav_ready() {
+    local code
+    # Authentication and method handling can vary by vendor release.
+    code=$(curl --noproxy '*' -sS --max-time 1 -o /dev/null \
+        -w '%{http_code}' "http://127.0.0.1:$1/" 2>/dev/null) &&
+        [[ $code =~ ^[234][0-9]{2}$ ]]
+}
+
+# Compare the storage and account state observed at the last successful start.
+# A changed mount, preference, or account goes through normal preparation.
+start_state_key() {
+    local identity paths profile_mount upload_mount accounts settings=
+    [[ $storage_mode != Standalone && ! -L $data && -d $data && -d $upload_tmp ]] || return 1
+    identity=$(process_identity "$1") || return 1
+    paths=$(stat -c '%d:%i:%u:%g:%a' -- "$data" "$upload_tmp") || return 1
+    profile_mount=$(findmnt -nro ID,OPTIONS -T "$data") || return 1
+    upload_mount=$(findmnt -nro ID,OPTIONS -T "$upload_tmp") || return 1
+    accounts=$(stat -c '%d:%i:%s:%y:%z' -- /etc/passwd /etc/group "$config/uid") || return 1
+    if [[ -f $config/settings ]]; then settings=$(<"$config/settings") || return 1; fi
+    if [[ -n $custom_upload ]]; then
+        [[ $upload_tmp == "$(realpath -e -- "$upload_tmp")" ]] || return 1
+        as_service /bin/sh -c 'test -w "$1" && test -x "$1"' -- "$upload_tmp" || return 1
+    fi
+    printf '%s\0' "$identity" "$storage_mode" "$data" "$upload_tmp" "$custom_upload" \
+        "$upload_limit" "$auto_update" "$paths" "$profile_mount" "$upload_mount" "$accounts" "$settings" |
+        sha256sum
+}
+
+reuse_running_service() {
+    local recorded port pid key
+    [[ -f $ready_state ]] || return 1
+    {
+        IFS= read -r recorded && IFS= read -r port
+    } < "$ready_state" || return 1
+    [[ $port =~ ^[0-9]+$ ]] || return 1
+    pid=$(service_pids) || return 1
+    key=$(start_state_key "$pid") || return 1
+    [[ $key == "$recorded" ]] && webdav_ready "$port"
+}
+
 start_service() {
+    if reuse_running_service 2>/dev/null; then return 0; fi
     prepare || fail "Could not prepare the WebDAV profile and upload storage."
     running && return 0
     local executable updater=off
@@ -747,13 +827,12 @@ start_service() {
         -u XDG_STATE_HOME HOME="$data" XDG_CONFIG_HOME="$data/.config" TMPDIR="$upload_tmp" \
         "$executable" "${args[@]}") \
         </dev/null >"$log" 2>&1 9>&- &
-    local launcher=$! code deadline=$((SECONDS + 10))
+    local launcher=$! pid key deadline=$((SECONDS + 10))
     while (( SECONDS < deadline )) && kill -0 "$launcher" 2>/dev/null; do
-        # Authentication and method handling can vary by vendor release.
-        # The authenticated PROPFIND check is separate from listener readiness.
-        if code=$(curl --noproxy '*' -sS --max-time 1 -o /dev/null \
-            -w '%{http_code}' "http://127.0.0.1:$port/" 2>/dev/null) &&
-            [[ $code =~ ^[234][0-9]{2}$ ]] && kill -0 "$launcher" 2>/dev/null; then
+        if webdav_ready "$port" && kill -0 "$launcher" 2>/dev/null; then
+            if pid=$(service_pids) && key=$(start_state_key "$pid" 2>/dev/null); then
+                write_runtime_state "$ready_state" "$key" "$port" 2>/dev/null || true
+            fi
             echo "Sync WebDAV is ready on port $port."
             return 0
         fi
@@ -860,6 +939,7 @@ case $1 in
     uninstall)
         rm -f -- "$boot_pending"
         uninstall_vendor
+        rm -f -- "$version_cache" "$ready_state"
         ;;
     update)
         running && fail "Stop Sync WebDAV before running update."
