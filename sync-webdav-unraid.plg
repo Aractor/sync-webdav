@@ -29,11 +29,13 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 -->
 <PLUGIN name="sync-webdav-unraid" author="Aractor" icon="sync-webdav.png"
-        version="2026.12.16c" min="7.0.0" launch="Settings/SyncWebDAV"
+        version="2026.12.16d" min="7.0.0" launch="Settings/SyncWebDAV"
         pluginURL="https://github.com/Aractor/sync-webdav/releases/latest/download/sync-webdav-unraid.plg">
 
 <!-- Show release notes in Unraid's plugin manager. -->
 <CHANGES>
+###2026.12.16d
+- Wait for custom upload storage on array start and cancel the wait on array stop.
 ###2026.12.16c
 - Wait for custom upload storage before starting WebDAV in OS-drive mode.
 - Keep Settings responsive during service operations and bound the HTTP readiness wait.
@@ -76,7 +78,7 @@ SOFTWARE.
 
 <!-- Install the command for sign-in, configuration, and service control. -->
 <FILE Name="/usr/local/emhttp/plugins/sync-webdav-unraid/scripts/sync-webdav-unraid" Mode="0755">
-<SHA256>29133274b34f6be511402af9aa703ca216c0cd2eb09211ddac9dd7efb79c7a4f</SHA256>
+<SHA256>c718f386f5d86f4047b22943ca8144190b146556f704b37576700a74502181d8</SHA256>
 <INLINE>#!/bin/bash
 set -euo pipefail
 umask 077
@@ -849,13 +851,15 @@ start_service() {
 
 boot_storage_ready() {
     case $storage_mode in
+        Array)
+            if ! appdata_available; then
+                echo "Waiting for array appdata at /mnt/user/appdata."
+                return 1
+            fi
+            ;;
         Boot)
             if ! mountpoint -q -- /boot; then
                 echo "Waiting for the Unraid OS drive at /boot."
-                return 1
-            fi
-            if [[ -n $custom_upload ]] &amp;&amp; ! upload_mount_available "$upload_tmp"; then
-                printf 'Waiting for upload storage at %s.\n' "$upload_tmp"
                 return 1
             fi
             ;;
@@ -870,6 +874,15 @@ boot_storage_ready() {
             fi
             ;;
     esac
+    if [[ -n $custom_upload ]] &amp;&amp; ! upload_mount_available "$upload_tmp"; then
+        printf 'Waiting for upload storage at %s.\n' "$upload_tmp"
+        return 1
+    fi
+}
+
+queue_storage_start() {
+    touch -- "$boot_pending"
+    nohup "$0" boot-wait &lt;/dev/null &gt;"$boot_log" 2&gt;&amp;1 9&gt;&amp;- &amp;
 }
 
 wait_for_boot_storage() {
@@ -889,7 +902,7 @@ wait_for_boot_storage() {
         if (( result != boot_retry )); then return "$result"; fi
         sleep 2
     done
-    fail "WebDAV did not start within the boot wait period. See the last wait reason above."
+    fail "WebDAV did not start within the autostart wait period. See the last wait reason above."
 }
 
 case ${1:-help} in
@@ -978,23 +991,29 @@ case $1 in
         stop_service
         ;;
     boot)
-        if (( autostart )) &amp;&amp; [[ $storage_mode != Array ]]; then
-            touch -- "$boot_pending"
-            nohup "$0" boot-wait &lt;/dev/null &gt;"$boot_log" 2&gt;&amp;1 9&gt;&amp;- &amp;
-        fi
+        if (( autostart )) &amp;&amp; [[ $storage_mode != Array ]]; then queue_storage_start; fi
         ;;
     boot-start)
-        if [[ -f $boot_pending &amp;&amp; $storage_mode != Array ]] &amp;&amp; (( autostart )); then
+        if [[ -f $boot_pending ]] &amp;&amp; (( autostart )); then
             boot_storage_ready || exit "$boot_retry"
             rm -f -- "$boot_pending"
             start_service
         fi
         ;;
     array-start)
-        if [[ $storage_mode == Array ]] &amp;&amp; (( autostart )); then start_service; fi
+        if [[ $storage_mode == Array ]] &amp;&amp; (( autostart )); then
+            if [[ -n $custom_upload ]]; then
+                queue_storage_start
+            else
+                start_service
+            fi
+        fi
         ;;
     array-stop)
-        if [[ $storage_mode == Array ]]; then stop_service; fi
+        if [[ $storage_mode == Array ]]; then
+            rm -f -- "$boot_pending"
+            stop_service
+        fi
         ;;
     *) usage &gt;&amp;2; exit 1 ;;
 esac

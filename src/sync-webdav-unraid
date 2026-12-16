@@ -770,13 +770,15 @@ start_service() {
 
 boot_storage_ready() {
     case $storage_mode in
+        Array)
+            if ! appdata_available; then
+                echo "Waiting for array appdata at /mnt/user/appdata."
+                return 1
+            fi
+            ;;
         Boot)
             if ! mountpoint -q -- /boot; then
                 echo "Waiting for the Unraid OS drive at /boot."
-                return 1
-            fi
-            if [[ -n $custom_upload ]] && ! upload_mount_available "$upload_tmp"; then
-                printf 'Waiting for upload storage at %s.\n' "$upload_tmp"
                 return 1
             fi
             ;;
@@ -791,6 +793,15 @@ boot_storage_ready() {
             fi
             ;;
     esac
+    if [[ -n $custom_upload ]] && ! upload_mount_available "$upload_tmp"; then
+        printf 'Waiting for upload storage at %s.\n' "$upload_tmp"
+        return 1
+    fi
+}
+
+queue_storage_start() {
+    touch -- "$boot_pending"
+    nohup "$0" boot-wait </dev/null >"$boot_log" 2>&1 9>&- &
 }
 
 wait_for_boot_storage() {
@@ -810,7 +821,7 @@ wait_for_boot_storage() {
         if (( result != boot_retry )); then return "$result"; fi
         sleep 2
     done
-    fail "WebDAV did not start within the boot wait period. See the last wait reason above."
+    fail "WebDAV did not start within the autostart wait period. See the last wait reason above."
 }
 
 case ${1:-help} in
@@ -899,23 +910,29 @@ case $1 in
         stop_service
         ;;
     boot)
-        if (( autostart )) && [[ $storage_mode != Array ]]; then
-            touch -- "$boot_pending"
-            nohup "$0" boot-wait </dev/null >"$boot_log" 2>&1 9>&- &
-        fi
+        if (( autostart )) && [[ $storage_mode != Array ]]; then queue_storage_start; fi
         ;;
     boot-start)
-        if [[ -f $boot_pending && $storage_mode != Array ]] && (( autostart )); then
+        if [[ -f $boot_pending ]] && (( autostart )); then
             boot_storage_ready || exit "$boot_retry"
             rm -f -- "$boot_pending"
             start_service
         fi
         ;;
     array-start)
-        if [[ $storage_mode == Array ]] && (( autostart )); then start_service; fi
+        if [[ $storage_mode == Array ]] && (( autostart )); then
+            if [[ -n $custom_upload ]]; then
+                queue_storage_start
+            else
+                start_service
+            fi
+        fi
         ;;
     array-stop)
-        if [[ $storage_mode == Array ]]; then stop_service; fi
+        if [[ $storage_mode == Array ]]; then
+            rm -f -- "$boot_pending"
+            stop_service
+        fi
         ;;
     *) usage >&2; exit 1 ;;
 esac
