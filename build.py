@@ -56,11 +56,25 @@ manifest = f"""<?xml version="1.0" encoding="UTF-8"?>
 {license_text}
 -->
 <PLUGIN name="sync-webdav-unraid" author="Aractor" icon="{ICON}"
-        version="2026.12.03d" min="7.0.0" launch="Settings/SyncWebDAV"
+        version="2026.12.16d" min="7.0.0" launch="Settings/SyncWebDAV"
         pluginURL="{RELEASE_URL}">
 
 <!-- Show release notes in Unraid's plugin manager. -->
 <CHANGES>
+###2026.12.16d
+- Wait for custom upload storage on array start and cancel the wait on array stop.
+###2026.12.16c
+- Wait for custom upload storage before starting WebDAV in OS-drive mode.
+- Keep Settings responsive during service operations and bound the HTTP readiness wait.
+###2026.12.16b
+- Send Unraid’s current CSRF token and show meaningful settings request errors.
+###2026.12.16a
+- Display the effective upload path and load settings through a read-only status request.
+###2026.12.16
+- Allow a custom temporary upload folder in Settings.
+###2026.12.05
+- Add WebDAV settings and service controls, optional vendor updates, and an OS-drive profile for pre-array access.
+- Limit RAM upload staging and remove previous profile copies after storage migration.
 ###2026.12.03d
 - Reuse the dedicated account and group, allocate missing IDs, and detect saved profile ownership conflicts.
 ###2026.12.03c
@@ -98,6 +112,10 @@ manifest += installed_file(
     f"{PLUGIN}/SyncWebDAV.page", "0644", (ROOT / "src/SyncWebDAV.page").read_text()
 )
 
+manifest += installed_file(
+    f"{PLUGIN}/settings.php", "0644", (ROOT / "src/settings.php").read_text()
+)
+
 # Install the icon at the plugin root for Unraid versions that use that URL.
 icon_data = (ROOT / "src" / "images" / "sync-webdav-unraid.png").read_bytes()
 manifest += (
@@ -118,14 +136,14 @@ manifest += installed_file(
     "can access your Sync files.",
 )
 
-# Add the hooks that handle array startup and shutdown.
-manifest += "\n<!-- Start WebDAV when the array comes online if autostart is enabled. -->\n"
+# Use array lifecycle hooks only for array-backed storage.
+manifest += "\n<!-- Start WebDAV for array-backed storage when autostart is enabled. -->\n"
 manifest += installed_file(
     f"{PLUGIN}/event/started", "0755", f"#!/bin/bash\nexec {COMMAND} array-start\n"
 )
-manifest += "\n<!-- Stop WebDAV before the array goes offline. -->\n"
+manifest += "\n<!-- Stop WebDAV for array-backed storage before the array goes offline. -->\n"
 manifest += installed_file(
-    f"{PLUGIN}/event/stopping_svcs", "0755", f"#!/bin/bash\nexec {COMMAND} stop\n"
+    f"{PLUGIN}/event/stopping_svcs", "0755", f"#!/bin/bash\nexec {COMMAND} array-stop\n"
 )
 
 # Add the install script that links the command and sets up the vendor server.
@@ -134,10 +152,11 @@ manifest += lifecycle_script(f"""
 set -e
 {COMMAND} install
 ln -sfn {COMMAND} {LINK}
+{COMMAND} boot
 if mountpoint -q /mnt/user && [[ -d /mnt/user/appdata ]]; then
     {COMMAND} array-start || echo "See sync-webdav-unraid logs for service startup details."
 fi
-echo "Start the array and run sync-webdav-unraid login to finish setup."
+echo "Open Settings → Sync.com WebDAV and run sync-webdav-unraid login for initial sign-in."
 """)
 
 # Add the removal script that stops WebDAV and removes the plugin files.
