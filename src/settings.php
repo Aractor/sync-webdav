@@ -13,7 +13,7 @@ $method = $_SERVER['REQUEST_METHOD'];
 if ($method === 'GET') {
     $action = 'status';
 } elseif ($method === 'POST') {
-    $vars = @parse_ini_file('/var/local/emhttp/var.ini', false, INI_SCANNER_RAW) ?: [];
+    $vars = @parse_ini_file('/var/local/emhttp/var.ini', false) ?: [];
     $expectedToken = $vars['csrf_token'] ?? '';
     $token = $_POST['syncWebDavToken'] ?? $_POST['csrf_token'] ?? null;
     if ($expectedToken === '' || !is_string($token) || !hash_equals($expectedToken, $token)) {

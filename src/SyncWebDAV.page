@@ -3,7 +3,7 @@ Title="Sync.com WebDAV"
 Icon="cloud"
 ---
 <?php
-$syncWebDavVars = @parse_ini_file('/var/local/emhttp/var.ini', false, INI_SCANNER_RAW) ?: [];
+$syncWebDavVars = @parse_ini_file('/var/local/emhttp/var.ini', false) ?: [];
 ?>
 <style>
 #sync-webdav-settings { max-width: 62rem; }
@@ -35,7 +35,7 @@ $syncWebDavVars = @parse_ini_file('/var/local/emhttp/var.ini', false, INI_SCANNE
   <button type="button" id="sync-webdav-service" hidden></button>
   </div>
   <form id="sync-webdav-form" method="post" autocomplete="off">
-    <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($syncWebDavVars['csrf_token'] ?? '', ENT_QUOTES, 'UTF-8') ?>">
+    <input type="hidden" id="sync-webdav-csrf" name="csrf_token" value="<?= htmlspecialchars($syncWebDavVars['csrf_token'] ?? '', ENT_QUOTES, 'UTF-8') ?>">
     <p>
       <label><input type="checkbox" name="updates" disabled> Enable auto updates</label><br>
       Allow Sync.com to update the WebDAV server automatically.
@@ -117,12 +117,23 @@ $syncWebDavVars = @parse_ini_file('/var/local/emhttp/var.ini', false, INI_SCANNE
   }
 
   async function request(action, values = {}) {
-    const token = form.elements.csrf_token.value;
+    // Unraid can append another csrf_token input to every form.
+    const token = typeof csrf_token === 'string' && csrf_token
+      ? csrf_token : document.getElementById('sync-webdav-csrf').value;
     const body = new URLSearchParams({action, csrf_token: token, syncWebDavToken: token, ...values});
     const response = await fetch('/plugins/sync-webdav-unraid/settings.php',
       action === 'status' ? {cache: 'no-store'} : {method: 'POST', body});
-    const result = await response.json();
-    if (!response.ok) throw new Error(result.error || 'The WebDAV action failed.');
+    const responseBody = await response.text();
+    let result;
+    try {
+      result = JSON.parse(responseBody);
+    } catch {
+      if (response.status === 401 || response.status === 403) {
+        throw new Error('Unraid rejected the session token. Reload Settings and try again.');
+      }
+      throw new Error(`Unraid returned no valid settings response (HTTP ${response.status}).`);
+    }
+    if (!response.ok) throw new Error(result.error || `The WebDAV action failed (HTTP ${response.status}).`);
     return result;
   }
 
