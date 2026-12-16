@@ -56,11 +56,14 @@ manifest = f"""<?xml version="1.0" encoding="UTF-8"?>
 {license_text}
 -->
 <PLUGIN name="sync-webdav-unraid" author="Aractor" icon="{ICON}"
-        version="2026.12.16d" min="7.0.0" launch="Settings/SyncWebDAV"
+        version="2026.12.16e" min="7.0.0" launch="Settings/SyncWebDAV"
         pluginURL="{RELEASE_URL}">
 
 <!-- Show release notes in Unraid's plugin manager. -->
 <CHANGES>
+###2026.12.16e
+- Cache the version of the running WebDAV executable in Settings.
+- Skip repeated service preparation when the running server and its settings still match.
 ###2026.12.16d
 - Wait for custom upload storage on array start and cancel the wait on array stop.
 ###2026.12.16c
