@@ -29,11 +29,13 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 -->
 <PLUGIN name="sync-webdav-unraid" author="Aractor" icon="sync-webdav.png"
-        version="2026.12.05" min="7.0.0" launch="Settings/SyncWebDAV"
+        version="2026.12.16" min="7.0.0" launch="Settings/SyncWebDAV"
         pluginURL="https://github.com/Aractor/sync-webdav/releases/latest/download/sync-webdav-unraid.plg">
 
 <!-- Show release notes in Unraid's plugin manager. -->
 <CHANGES>
+###2026.12.16
+- Allow a custom temporary upload folder in Settings.
 ###2026.12.05
 - Add WebDAV settings and service controls, optional vendor updates, and an OS-drive profile for pre-array access.
 - Limit RAM upload staging and remove previous profile copies after storage migration.
@@ -67,7 +69,7 @@ SOFTWARE.
 
 <!-- Install the command for sign-in, configuration, and service control. -->
 <FILE Name="/usr/local/emhttp/plugins/sync-webdav-unraid/scripts/sync-webdav-unraid" Mode="0755">
-<SHA256>fb75c1e529ee606560bf19bb2335df31d231910f1fd4977ac26b090b2a1b0460</SHA256>
+<SHA256>488873591a039df7cd9358bd4a01543191de5efb35d5d903bf05eaac3234387d</SHA256>
 <INLINE>#!/bin/bash
 set -euo pipefail
 umask 077
@@ -88,6 +90,7 @@ auto_update=0
 pre_array=0
 autostart=0
 upload_limit=256
+custom_upload=
 standalone_data=
 storage_mode=Array
 log=/var/log/sync-webdav-unraid.log
@@ -178,6 +181,30 @@ storage_path_available() {
     done
 }
 
+validate_upload_path() {
+    local path=$1 target uid
+    [[ -z $path ]] &amp;&amp; return 0
+    case $path in
+        /mnt/*/*|/srv/*/*) ;;
+        *) fail "Choose a dedicated upload directory on mounted storage under /mnt or /srv." ;;
+    esac
+    [[ $path != *[[:cntrl:]]* &amp;&amp; $path != *[[:space:]] &amp;&amp; $path == "$(realpath -m -- "$path")" ]] ||
+        fail "Enter a canonical path without symbolic links, control characters, or trailing whitespace."
+    case $path/ in
+        "$legacy_data/"*|"$boot_data/"*) fail "Keep upload staging outside the WebDAV profile." ;;
+    esac
+    if [[ -n $standalone_data &amp;&amp; ( $path == "$standalone_data" || $path == "$standalone_data/"* ) ]]; then
+        fail "Keep upload staging outside the WebDAV profile."
+    fi
+    target=$(findmnt -nro TARGET -T "$path") || fail "Mount the upload storage first."
+    [[ $target != / &amp;&amp; $path != "$target" ]] || fail "Choose a subdirectory of mounted storage."
+    uid=$(id -u "$service_user") || fail "Run sync-webdav-unraid login before setting a custom upload directory."
+    [[ -d $path &amp;&amp; $(stat -c '%u:%a' -- "$path") == "$uid:700" ]] ||
+        fail "The upload directory must exist, belong to $service_user, and have mode 0700."
+    as_service test -w "$path" &amp;&amp; as_service test -x "$path" ||
+        fail "The WebDAV service account cannot access the upload directory."
+}
+
 load_preferences() {
     if [[ -f $config/storage ]]; then
         IFS= read -r standalone_data &lt; "$config/storage" || fail "Invalid previous storage settings."
@@ -185,6 +212,7 @@ load_preferences() {
     if [[ -f $config/preferences ]]; then
         read -r auto_update pre_array autostart upload_limit &lt; "$config/preferences" ||
             fail "Invalid WebDAV preferences."
+        custom_upload=$(sed -n '2p' "$config/preferences")
         upload_limit=${upload_limit:-256}
         [[ $auto_update$pre_array$autostart =~ ^[01]{3}$ ]] &amp;&amp;
             valid_upload_limit "$upload_limit" || fail "Invalid WebDAV preferences."
@@ -209,6 +237,7 @@ select_storage() {
         data=$boot_data
         upload_tmp=$ram_uploads
     fi
+    upload_tmp=${custom_upload:-$upload_tmp}
 }
 
 mount_boot_profile() (
@@ -290,6 +319,7 @@ write_preferences() (
     staged=$(mktemp "$config/preferences.XXXXXX") || return 1
     trap 'rm -f -- "$staged"' EXIT
     printf '%s %s %s %s\n' "$auto_update" "$pre_array" "$autostart" "$upload_limit" &gt; "$staged" || return 1
+    printf '%s\n' "$custom_upload" &gt;&gt; "$staged" || return 1
     mv -fT -- "$staged" "$config/preferences"
 )
 
@@ -358,18 +388,20 @@ cleanup_migration() {
 attempt() ( "$@" )
 
 save_preferences() {
-    [[ $# == 5 &amp;&amp; $1$2$3$4 =~ ^[01]{4}$ ]] &amp;&amp; valid_upload_limit "$5" ||
+    [[ $# == 6 &amp;&amp; $1$2$3$4 =~ ^[01]{4}$ ]] &amp;&amp; valid_upload_limit "$5" ||
         fail "Invalid WebDAV settings. Enter a whole number from 1 to 65536 MiB."
-    local next_auto=$1 next_pre=$2 next_autostart=$3 confirmed=$4 next_limit=$5
+    local next_auto=$1 next_pre=$2 next_autostart=$3 confirmed=$4 next_limit=$5 next_upload=$6
     local old_limit=$upload_limit backup= old_identity=
-    if (( next_pre )); then check_upload_budget "$next_limit"; fi
+    local old_custom=$custom_upload
+    validate_upload_path "$next_upload"
+    if (( next_pre )) &amp;&amp; [[ -z $next_upload ]]; then check_upload_budget "$next_limit"; fi
     local was_running=0 restart=0 old_data=$data old_upload=$upload_tmp
     local old_mode=$storage_mode old_auto=$auto_update old_pre=$pre_array old_autostart=$autostart
     local changed_storage=0
     if [[ $next_pre != "$pre_array" || $storage_mode == Standalone ]]; then changed_storage=1; fi
     if running; then
         was_running=1
-        if (( changed_storage || next_auto != auto_update || (next_pre &amp;&amp; next_limit != upload_limit) )); then
+        if (( changed_storage || next_auto != auto_update || (next_pre &amp;&amp; next_limit != upload_limit) )) || [[ $next_upload != "$custom_upload" ]]; then
             restart=1
             (( confirmed )) || fail "Confirm the restart before applying these changes."
         fi
@@ -385,6 +417,7 @@ save_preferences() {
     if (( restart )); then stop_service; fi
     if (( changed_storage )); then rm -f -- "$boot_pending"; fi
     auto_update=$next_auto pre_array=$next_pre autostart=$next_autostart upload_limit=$next_limit
+    custom_upload=$next_upload
     select_storage
     if { (( ! changed_storage )) ||
         { [[ $old_mode == Array &amp;&amp; ! -f $config/uid &amp;&amp; ! -e $old_data ]] ||
@@ -395,14 +428,14 @@ save_preferences() {
         if (( changed_storage )) &amp;&amp; [[ -n $backup ]]; then
             cleanup_migration "$old_data" "$old_mode" "$backup" "$old_identity" || true
         fi
-        if [[ $old_mode == Boot &amp;&amp; $storage_mode == Array ]] &amp;&amp; mountpoint -q -- "$ram_uploads"; then
+        if [[ $old_upload == "$ram_uploads" &amp;&amp; $upload_tmp != "$ram_uploads" ]] &amp;&amp; mountpoint -q -- "$ram_uploads"; then
             release_ram_uploads || echo "Cleanup incomplete. RAM upload staging is still mounted."
         fi
         echo "Settings saved."
         return
     fi
     if (( restart )); then attempt stop_service || true; fi
-    data=$old_data upload_tmp=$old_upload storage_mode=$old_mode
+    data=$old_data upload_tmp=$old_upload storage_mode=$old_mode custom_upload=$old_custom
     auto_update=$old_auto pre_array=$old_pre autostart=$old_autostart upload_limit=$old_limit
     if (( was_running &amp;&amp; restart )); then
         attempt start_service || fail "Settings were not saved and WebDAV could not restart. Check the service log."
@@ -483,7 +516,9 @@ prepare() {
     elif [[ $(stat -c '%g' -- "$data") != "$gid" ]]; then
         chgrp -h -- "$service_group" "$data" || fail "Could not set the WebDAV profile group."
     fi
-    if [[ $storage_mode == Boot ]]; then
+    if [[ -n $custom_upload ]]; then
+        validate_upload_path "$custom_upload"
+    elif [[ $storage_mode == Boot ]]; then
         mount_ram_uploads "$uid" "$gid"
     elif [[ $data == "$legacy_data" ]]; then
         (cd "$data" &amp;&amp; as_service mkdir -p -- upload-tmp)
@@ -520,6 +555,10 @@ cache_vendor_uninstaller() (
 )
 
 uninstall_vendor() {
+    if [[ -n $custom_upload ]]; then
+        custom_upload=
+        select_storage
+    fi
     local mounts mount path
     mounts=$(findmnt --raw --noheadings --output TARGET) ||
         fail "Could not check for mounts in the Sync WebDAV directories."
@@ -739,7 +778,7 @@ show_settings() {
             version=$vendor_version
         fi
     fi
-    printf '%s\n' "$auto_update" "$pre_array" "$autostart" "$state" "$version" "$storage_mode" "$upload_limit"
+    printf '%s\n' "$auto_update" "$pre_array" "$autostart" "$state" "$version" "$storage_mode" "$upload_limit" "$custom_upload" end
 }
 
 start_service() {
@@ -896,7 +935,7 @@ esac
 
 <!-- Add the Settings page with status and setup instructions. -->
 <FILE Name="/usr/local/emhttp/plugins/sync-webdav-unraid/SyncWebDAV.page" Mode="0644">
-<SHA256>b10703e194b74307323f2fb1e657e2a4b8fd897ba6b105a1a5763a0edd99535c</SHA256>
+<SHA256>fecaa764eae7698878733f250b3e1312ddb315b01eaf2f7a0c6b0834c6244154</SHA256>
 <INLINE>Menu="NetworkSettings"
 Title="Sync.com WebDAV"
 Icon="cloud"
@@ -941,7 +980,13 @@ $syncWebDavVars = @parse_ini_file('/var/local/emhttp/var.ini', false, INI_SCANNE
     &lt;/p&gt;
     &lt;p&gt;
       &lt;label&gt;&lt;input type="checkbox" name="preArray" disabled&gt; Make available before array is started&lt;/label&gt;&lt;br&gt;
-      Store persistent data on the OS drive and stage uploads in RAM. Switching storage removes the previous profile copy after migration.
+      Store persistent data on the OS drive. The default upload staging uses RAM. Switching storage removes the previous profile copy after migration.
+    &lt;/p&gt;
+    &lt;p&gt;
+      &lt;label for="sync-webdav-upload-path"&gt;Temporary upload folder&lt;/label&gt;&lt;br&gt;
+      &lt;input id="sync-webdav-upload-path" type="text" name="uploadPath" size="50"
+             maxlength="4095" placeholder="Use storage default" disabled&gt;&lt;br&gt;
+      Enter a dedicated absolute path on mounted storage. Leave blank to use the storage default.
     &lt;/p&gt;
     &lt;p id="sync-webdav-limit-row" hidden&gt;
       &lt;label for="sync-webdav-limit"&gt;Maximum file size (MiB)&lt;/label&gt;
@@ -966,6 +1011,7 @@ $syncWebDavVars = @parse_ini_file('/var/local/emhttp/var.ini', false, INI_SCANNE
   const message = document.getElementById('sync-webdav-message');
   const limitRow = document.getElementById('sync-webdav-limit-row');
   const limit = form.elements.uploadLimit;
+  const uploadPath = form.elements.uploadPath;
   const keys = ['updates', 'preArray', 'autostart'];
   const storageLabels = {
     Array: 'Array-backed appdata',
@@ -977,12 +1023,14 @@ $syncWebDavVars = @parse_ini_file('/var/local/emhttp/var.ini', false, INI_SCANNE
 
   function hasEdits() {
     return saved &amp;&amp; (keys.some(key =&gt; form.elements[key].checked !== saved[key]) ||
-      (form.elements.preArray.checked &amp;&amp; limit.value !== saved.uploadLimit));
+      uploadPath.value !== saved.uploadPath ||
+      (form.elements.preArray.checked &amp;&amp; !uploadPath.value &amp;&amp; limit.value !== saved.uploadLimit));
   }
 
   function updateControls() {
     keys.forEach(key =&gt; { form.elements[key].disabled = busy || !saved; });
-    limitRow.hidden = !saved || !form.elements.preArray.checked;
+    uploadPath.disabled = busy || !saved;
+    limitRow.hidden = !saved || !form.elements.preArray.checked || !!uploadPath.value;
     limit.disabled = busy || limitRow.hidden;
     form.querySelectorAll('button').forEach(button =&gt; { button.disabled = busy || !hasEdits(); });
     service.hidden = !saved;
@@ -998,6 +1046,7 @@ $syncWebDavVars = @parse_ini_file('/var/local/emhttp/var.ini', false, INI_SCANNE
     if (restoreChecks) {
       keys.forEach(key =&gt; { form.elements[key].checked = state[key]; });
       limit.value = state.uploadLimit;
+      uploadPath.value = state.uploadPath;
     }
   }
 
@@ -1036,11 +1085,13 @@ $syncWebDavVars = @parse_ini_file('/var/local/emhttp/var.ini', false, INI_SCANNE
 
   form.addEventListener('change', updateControls);
   limit.addEventListener('input', updateControls);
+  uploadPath.addEventListener('input', updateControls);
   form.addEventListener('reset', event =&gt; {
     event.preventDefault();
     if (busy || !saved) return;
     keys.forEach(key =&gt; { form.elements[key].checked = saved[key]; });
     limit.value = saved.uploadLimit;
+    uploadPath.value = saved.uploadPath;
     message.textContent = '';
     updateControls();
   });
@@ -1049,11 +1100,13 @@ $syncWebDavVars = @parse_ini_file('/var/local/emhttp/var.ini', false, INI_SCANNE
     if (busy || !hasEdits()) return;
     const restart = saved.status === 'Running' &amp;&amp;
       (saved.storage === 'Standalone' || ['updates', 'preArray'].some(key =&gt; form.elements[key].checked !== saved[key]) ||
-        (saved.preArray &amp;&amp; limit.value !== saved.uploadLimit));
+        uploadPath.value !== saved.uploadPath ||
+        (saved.preArray &amp;&amp; !uploadPath.value &amp;&amp; limit.value !== saved.uploadLimit));
     if (restart &amp;&amp; !window.confirm('Saving these settings will restart WebDAV. Any active transfers will be interrupted. Continue?')) return;
     const values = Object.fromEntries(keys.map(key =&gt; [key, form.elements[key].checked ? '1' : '0']));
     values.confirmed = restart ? '1' : '0';
-    values.uploadLimit = form.elements.preArray.checked ? limit.value : saved.uploadLimit;
+    values.uploadLimit = limitRow.hidden ? saved.uploadLimit : limit.value;
+    values.uploadPath = uploadPath.value;
     apply('save', values, 'Settings saved.');
   });
   service.addEventListener('click', () =&gt; {
@@ -1069,7 +1122,7 @@ $syncWebDavVars = @parse_ini_file('/var/local/emhttp/var.ini', false, INI_SCANNE
 </INLINE>
 </FILE>
 <FILE Name="/usr/local/emhttp/plugins/sync-webdav-unraid/settings.php" Mode="0644">
-<SHA256>9892f6cf4f305281a0d183ceaee382cca7cb2d84650fe0ce6bec0c53ede8c58e</SHA256>
+<SHA256>99217a06118784f0cdcab8b316e319b8aa9a7ed3e66c21180dc2d21b0eb258d3</SHA256>
 <INLINE>&lt;?php
 header('Content-Type: application/json; charset=utf-8');
 header('Cache-Control: no-store');
@@ -1116,7 +1169,11 @@ switch ($_POST['action'] ?? '') {
         if (!is_string($limit) || !preg_match('/\A[1-9][0-9]{0,4}\z/', $limit) || (int)$limit &gt; 65536) {
             respond(400, ['error' =&gt; 'Enter a maximum file size of 1 to 65536 MiB.']);
         }
-        $operation .= ' ' . escapeshellarg($limit);
+        $path = $_POST['uploadPath'] ?? null;
+        if (!is_string($path) || strlen($path) &gt; 4095 || preg_match('/[\x00-\x1f\x7f]/', $path)) {
+            respond(400, ['error' =&gt; 'Invalid upload staging directory.']);
+        }
+        $operation .= ' ' . escapeshellarg($limit) . ' ' . escapeshellarg($path);
         break;
     default:
         respond(400, ['error' =&gt; 'Unknown WebDAV action.']);
@@ -1130,10 +1187,10 @@ if ($operation !== 'show-settings') {
 }
 
 exec($command . 'show-settings 2&gt;&amp;1', $state, $exitCode);
-if ($exitCode !== 0 || count($state) !== 7) {
+if ($exitCode !== 0 || count($state) !== 9 || $state[8] !== 'end') {
     respond(503, ['error' =&gt; 'Could not read the current WebDAV service status.']);
 }
-[$updates, $preArray, $autostart, $status, $version, $storage, $uploadLimit] = $state;
+[$updates, $preArray, $autostart, $status, $version, $storage, $uploadLimit, $uploadPath] = $state;
 respond(200, [
     'updates' =&gt; $updates === '1',
     'preArray' =&gt; $preArray === '1',
@@ -1142,6 +1199,7 @@ respond(200, [
     'version' =&gt; $version,
     'storage' =&gt; $storage,
     'uploadLimit' =&gt; $uploadLimit,
+    'uploadPath' =&gt; $uploadPath,
     'message' =&gt; isset($output) &amp;&amp; ($_POST['action'] ?? '') === 'save' ? implode("\n", $output) : '',
 ]);
 </INLINE>

@@ -28,8 +28,9 @@ The page displays the service status, active WebDAV version when running, and cu
 | Setting | Behavior |
 |---|---|
 | **Enable auto updates** | Enables Sync.com's updater for the service account. Updated executables persist with its profile. With the setting off, WebDAV uses the plugin's verified pinned version. |
-| **Make available before array is started** | Keeps persistent WebDAV state in a 256 MiB filesystem image on the Unraid OS drive. Temporary uploads use RAM and are limited by available RAM-backed filesystem space. With the setting off, WebDAV uses appdata and follows the array lifecycle. |
-| **Maximum file size (MiB)** | Visible in pre-array mode. Sets the shared RAM upload staging limit, 256 MiB by default, with a ceiling of one quarter of host RAM. Concurrent uploads share the capacity. |
+| **Make available before array is started** | Keeps persistent WebDAV state in a 256 MiB filesystem image on the Unraid OS drive. Temporary uploads use RAM by default. With the setting off, WebDAV uses appdata and follows the array lifecycle. |
+| **Temporary upload folder** | Optional absolute path to an existing, dedicated directory on mounted storage under `/mnt` or `/srv`. Set ownership to `syncwebdav` and permissions to `0700`. Leave it blank for appdata staging or RAM staging in pre-array mode. For pre-array startup, the custom directory must already be mounted. |
+| **Maximum file size (MiB)** | Visible in pre-array mode when the temporary upload folder is blank. Sets the shared RAM upload staging limit, 256 MiB by default, with a ceiling of one quarter of host RAM. Concurrent uploads share the capacity. |
 | **Enable WebDAV Autostart** | Starts WebDAV at boot in pre-array mode, or at array startup in appdata mode. |
 
 Click **Save Changes** to apply checkbox edits or **Reset** to discard them. Confirm if applying the changes requires restarting a running service. **Stop WebDAV** warns about active transfers and stops the service after confirmation. **Start WebDAV** starts it immediately using the saved settings. Start and stop leave checkbox preferences untouched.

@@ -56,11 +56,13 @@ manifest = f"""<?xml version="1.0" encoding="UTF-8"?>
 {license_text}
 -->
 <PLUGIN name="sync-webdav-unraid" author="Aractor" icon="{ICON}"
-        version="2026.12.05" min="7.0.0" launch="Settings/SyncWebDAV"
+        version="2026.12.16" min="7.0.0" launch="Settings/SyncWebDAV"
         pluginURL="{RELEASE_URL}">
 
 <!-- Show release notes in Unraid's plugin manager. -->
 <CHANGES>
+###2026.12.16
+- Allow a custom temporary upload folder in Settings.
 ###2026.12.05
 - Add WebDAV settings and service controls, optional vendor updates, and an OS-drive profile for pre-array access.
 - Limit RAM upload staging and remove previous profile copies after storage migration.

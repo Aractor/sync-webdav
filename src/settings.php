@@ -44,7 +44,11 @@ switch ($_POST['action'] ?? '') {
         if (!is_string($limit) || !preg_match('/\A[1-9][0-9]{0,4}\z/', $limit) || (int)$limit > 65536) {
             respond(400, ['error' => 'Enter a maximum file size of 1 to 65536 MiB.']);
         }
-        $operation .= ' ' . escapeshellarg($limit);
+        $path = $_POST['uploadPath'] ?? null;
+        if (!is_string($path) || strlen($path) > 4095 || preg_match('/[\x00-\x1f\x7f]/', $path)) {
+            respond(400, ['error' => 'Invalid upload staging directory.']);
+        }
+        $operation .= ' ' . escapeshellarg($limit) . ' ' . escapeshellarg($path);
         break;
     default:
         respond(400, ['error' => 'Unknown WebDAV action.']);
@@ -58,10 +62,10 @@ if ($operation !== 'show-settings') {
 }
 
 exec($command . 'show-settings 2>&1', $state, $exitCode);
-if ($exitCode !== 0 || count($state) !== 7) {
+if ($exitCode !== 0 || count($state) !== 9 || $state[8] !== 'end') {
     respond(503, ['error' => 'Could not read the current WebDAV service status.']);
 }
-[$updates, $preArray, $autostart, $status, $version, $storage, $uploadLimit] = $state;
+[$updates, $preArray, $autostart, $status, $version, $storage, $uploadLimit, $uploadPath] = $state;
 respond(200, [
     'updates' => $updates === '1',
     'preArray' => $preArray === '1',
@@ -70,5 +74,6 @@ respond(200, [
     'version' => $version,
     'storage' => $storage,
     'uploadLimit' => $uploadLimit,
+    'uploadPath' => $uploadPath,
     'message' => isset($output) && ($_POST['action'] ?? '') === 'save' ? implode("\n", $output) : '',
 ]);

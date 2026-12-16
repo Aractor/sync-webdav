@@ -42,7 +42,13 @@ $syncWebDavVars = @parse_ini_file('/var/local/emhttp/var.ini', false, INI_SCANNE
     </p>
     <p>
       <label><input type="checkbox" name="preArray" disabled> Make available before array is started</label><br>
-      Store persistent data on the OS drive and stage uploads in RAM. Switching storage removes the previous profile copy after migration.
+      Store persistent data on the OS drive. The default upload staging uses RAM. Switching storage removes the previous profile copy after migration.
+    </p>
+    <p>
+      <label for="sync-webdav-upload-path">Temporary upload folder</label><br>
+      <input id="sync-webdav-upload-path" type="text" name="uploadPath" size="50"
+             maxlength="4095" placeholder="Use storage default" disabled><br>
+      Enter a dedicated absolute path on mounted storage. Leave blank to use the storage default.
     </p>
     <p id="sync-webdav-limit-row" hidden>
       <label for="sync-webdav-limit">Maximum file size (MiB)</label>
@@ -67,6 +73,7 @@ $syncWebDavVars = @parse_ini_file('/var/local/emhttp/var.ini', false, INI_SCANNE
   const message = document.getElementById('sync-webdav-message');
   const limitRow = document.getElementById('sync-webdav-limit-row');
   const limit = form.elements.uploadLimit;
+  const uploadPath = form.elements.uploadPath;
   const keys = ['updates', 'preArray', 'autostart'];
   const storageLabels = {
     Array: 'Array-backed appdata',
@@ -78,12 +85,14 @@ $syncWebDavVars = @parse_ini_file('/var/local/emhttp/var.ini', false, INI_SCANNE
 
   function hasEdits() {
     return saved && (keys.some(key => form.elements[key].checked !== saved[key]) ||
-      (form.elements.preArray.checked && limit.value !== saved.uploadLimit));
+      uploadPath.value !== saved.uploadPath ||
+      (form.elements.preArray.checked && !uploadPath.value && limit.value !== saved.uploadLimit));
   }
 
   function updateControls() {
     keys.forEach(key => { form.elements[key].disabled = busy || !saved; });
-    limitRow.hidden = !saved || !form.elements.preArray.checked;
+    uploadPath.disabled = busy || !saved;
+    limitRow.hidden = !saved || !form.elements.preArray.checked || !!uploadPath.value;
     limit.disabled = busy || limitRow.hidden;
     form.querySelectorAll('button').forEach(button => { button.disabled = busy || !hasEdits(); });
     service.hidden = !saved;
@@ -99,6 +108,7 @@ $syncWebDavVars = @parse_ini_file('/var/local/emhttp/var.ini', false, INI_SCANNE
     if (restoreChecks) {
       keys.forEach(key => { form.elements[key].checked = state[key]; });
       limit.value = state.uploadLimit;
+      uploadPath.value = state.uploadPath;
     }
   }
 
@@ -137,11 +147,13 @@ $syncWebDavVars = @parse_ini_file('/var/local/emhttp/var.ini', false, INI_SCANNE
 
   form.addEventListener('change', updateControls);
   limit.addEventListener('input', updateControls);
+  uploadPath.addEventListener('input', updateControls);
   form.addEventListener('reset', event => {
     event.preventDefault();
     if (busy || !saved) return;
     keys.forEach(key => { form.elements[key].checked = saved[key]; });
     limit.value = saved.uploadLimit;
+    uploadPath.value = saved.uploadPath;
     message.textContent = '';
     updateControls();
   });
@@ -150,11 +162,13 @@ $syncWebDavVars = @parse_ini_file('/var/local/emhttp/var.ini', false, INI_SCANNE
     if (busy || !hasEdits()) return;
     const restart = saved.status === 'Running' &&
       (saved.storage === 'Standalone' || ['updates', 'preArray'].some(key => form.elements[key].checked !== saved[key]) ||
-        (saved.preArray && limit.value !== saved.uploadLimit));
+        uploadPath.value !== saved.uploadPath ||
+        (saved.preArray && !uploadPath.value && limit.value !== saved.uploadLimit));
     if (restart && !window.confirm('Saving these settings will restart WebDAV. Any active transfers will be interrupted. Continue?')) return;
     const values = Object.fromEntries(keys.map(key => [key, form.elements[key].checked ? '1' : '0']));
     values.confirmed = restart ? '1' : '0';
-    values.uploadLimit = form.elements.preArray.checked ? limit.value : saved.uploadLimit;
+    values.uploadLimit = limitRow.hidden ? saved.uploadLimit : limit.value;
+    values.uploadPath = uploadPath.value;
     apply('save', values, 'Settings saved.');
   });
   service.addEventListener('click', () => {
